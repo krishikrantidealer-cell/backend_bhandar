@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const logger = require("./logger");
 
 const connectDB = async () => {
     try {
@@ -7,9 +8,9 @@ const connectDB = async () => {
             throw new Error("MONGO_URI/MONGODB_URI environment variable is missing");
         }
         await mongoose.connect(mongoUri);
-        console.log("✅ MongoDB Connected");
+        logger.info("dependency.mongodb.connected");
     } catch (error) {
-        console.error("❌ MongoDB Connection Error:", error.message);
+        logger.error("dependency.mongodb.connection_failed", { errorName: error?.name });
         throw error;
     }
 };

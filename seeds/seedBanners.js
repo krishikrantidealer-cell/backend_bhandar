@@ -150,7 +150,7 @@ async function seed() {
             imageUrlMedium: urls.medUrl,
             linkType: def.linkType,
             linkValue: def.linkValue,
-            order: def.order,
+            displayOrder: def.order,
             isActive: true,
         });
         console.log(`  💾 Saved: ${def.title}`);
@@ -175,7 +175,7 @@ async function seed() {
             imageUrlMedium: urls.medUrl,
             linkType: def.linkType,
             linkValue: def.linkValue,
-            order: def.order,
+            displayOrder: def.order,
             isActive: true,
         });
         console.log(`  💾 Saved: ${def.title}`);

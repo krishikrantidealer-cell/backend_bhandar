@@ -1,235 +1,316 @@
-const Category = require("../models/Category");
-const Collection = require("../models/Collection");
 const mongoose = require("mongoose");
+const Category = require("../models/Category");
+const Product = require("../models/Product");
+const { canonicalTaxonomyImage, signTaxonomyImage, signCommittedTaxonomyImage } = require("../config/gcs");
+const withTaxonomyWrite = require("../services/taxonomyWrite");
+
+const withCategoryImages = async (category, sign = signTaxonomyImage) => ({
+    ...category,
+    bannerImage: await sign(category.bannerImage),
+    iconImage: await sign(category.iconImage),
+    ...(category.cataloguePdf ? { cataloguePdf: await sign(category.cataloguePdf) } : {})
+});
+
+const normalizeSlug = value => String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+const escapeRegex = value => String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const httpError = (message, status = 400, code = "BAD_REQUEST") => {
+    const error = new Error(message);
+    error.status = status;
+    error.code = code;
+    return error;
+};
+
+const toNonNegativeInteger = (value, fallback = 0) => {
+    if (value === undefined || value === null || value === "") return fallback;
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 0) throw httpError("displayOrder must be a non-negative integer");
+    return parsed;
+};
+
+const normalizeSubCategories = (value, existing = []) => {
+    if (value === undefined) return existing;
+    const input = value;
+
+    if (!Array.isArray(input)) throw httpError("subCategories must be an array");
+
+    const existingById = new Map((existing || []).map(item => [String(item._id), item]));
+    for (const entry of input) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry) || Object.keys(entry).some(key => !["_id","name","slug","displayOrder","isActive"].includes(key))) throw httpError("Invalid subCategories entry");
+        if (entry._id && !mongoose.isValidObjectId(entry._id)) throw httpError("Invalid child ID");
+        if (entry._id && !existingById.has(String(entry._id))) throw httpError("Subcategory ID does not belong to this category");
+        if (entry.isActive !== undefined && typeof entry.isActive !== "boolean") throw httpError("isActive must be boolean");
+        if (typeof entry.name !== "string" || !entry.name.trim()) throw httpError("Child name is required");
+    }
+
+    return input
+        .map((entry, index) => {
+            const name = String(entry.name).trim();
+            const previous = existingById.get(String(entry._id));
+            const subCategory = {
+                name,
+                slug: normalizeSlug(entry.slug || previous?.slug || name),
+                displayOrder: toNonNegativeInteger(entry.displayOrder, previous?.displayOrder ?? index + 1),
+                isActive: entry.isActive ?? previous?.isActive ?? true
+            };
+            if (entry._id && mongoose.Types.ObjectId.isValid(entry._id)) subCategory._id = entry._id;
+            return subCategory;
+        });
+};
+
+const categoryPayload = (input, existing = null) => {
+    const allowed = ["name", "slug", "description", "displayOrder", "isActive", "bannerTitle", "bannerImage", "iconImage", "cataloguePdf", "subCategories"];
+    if (existing) allowed.push("version");
+    if (Object.keys(input).some(key => !allowed.includes(key))) throw httpError("Unsupported category field");
+    if (input.version !== undefined) {
+        if (!Number.isSafeInteger(input.version) || input.version < 0) throw httpError("Invalid category version");
+        if (input.version !== (existing?.version ?? 0)) throw httpError("Category has changed. Refresh before saving.", 409);
+    }
+    if (input.isActive !== undefined && typeof input.isActive !== "boolean") throw httpError("isActive must be boolean");
+    const name = String(input.name ?? existing?.name ?? "").trim();
+    if (!name) throw httpError("Category name is required");
+
+    return {
+        name,
+        slug: normalizeSlug(input.slug ?? existing?.slug ?? name),
+        description: String(input.description ?? existing?.description ?? "").trim(),
+        displayOrder: toNonNegativeInteger(input.displayOrder, existing?.displayOrder ?? 0),
+        isActive: input.isActive === undefined ? (existing?.isActive ?? true) : Boolean(input.isActive),
+        bannerTitle: String(input.bannerTitle ?? existing?.bannerTitle ?? name).trim(),
+        bannerImage: canonicalTaxonomyImage(String(input.bannerImage ?? existing?.bannerImage ?? "").trim()),
+        iconImage: canonicalTaxonomyImage(String(input.iconImage ?? existing?.iconImage ?? "").trim()),
+        cataloguePdf: canonicalTaxonomyImage(String(input.cataloguePdf ?? existing?.cataloguePdf ?? "").trim()),
+        subCategories: normalizeSubCategories(input.subCategories, existing?.subCategories || [])
+    };
+};
+
+const assertCategorySlugsAvailable = async (payload, excludeId, session) => {
+    const slugs = [payload.slug, ...payload.subCategories.map(item => item.slug)];
+    if (new Set(slugs).size !== slugs.length) {
+        throw httpError("Category and subcategory slugs must be globally unique", 409, "SLUG_CONFLICT");
+    }
+
+    const query = {
+        $or: [
+            { slug: { $in: slugs } },
+            { "subCategories.slug": { $in: slugs } }
+        ]
+    };
+    if (excludeId) query._id = { $ne: excludeId };
+
+    if (await Category.exists(query).session(session)) {
+        throw httpError("Category or subcategory slug already exists", 409, "SLUG_CONFLICT");
+    }
+};
+
+const publicSubCategory = ({ _id, name, slug, displayOrder, isActive }) => ({
+    _id, name, slug, displayOrder, isActive
+});
+
+const publicCategory = ({
+    _id, name, slug, description, displayOrder, isActive, bannerTitle, bannerImage,
+    iconImage, createdAt, updatedAt, version, subCategories
+}) => ({
+    _id, name, slug, description, displayOrder, isActive, bannerTitle, bannerImage,
+    iconImage, createdAt, updatedAt, version,
+    subCategories: (subCategories || [])
+        .filter(item => item.isActive)
+        .sort((left, right) => left.displayOrder - right.displayOrder || left.name.localeCompare(right.name))
+        .map(publicSubCategory)
+});
+
+const categoryLookup = identifier => {
+    const slug = normalizeSlug(identifier);
+    const conditions = [{ slug }, { "subCategories.slug": slug }];
+    if (mongoose.Types.ObjectId.isValid(identifier)) {
+        const objectId = new mongoose.Types.ObjectId(identifier);
+        conditions.unshift({ _id: objectId }, { "subCategories._id": objectId });
+    }
+    return { $or: conditions };
+};
+
+const categoryRootLookup = identifier => {
+    const slug = normalizeSlug(identifier);
+    return mongoose.Types.ObjectId.isValid(identifier)
+        ? { $or: [{ _id: identifier }, { slug }] }
+        : { slug };
+};
+
+const findPublicCategory = async identifier => {
+    const category = await Category.findOne({ isActive: true, ...categoryLookup(identifier) }).lean();
+    if (!category) return null;
+
+    const selectedSubCategory = (category.subCategories || []).find(item => (
+        String(item._id) === identifier.toLowerCase() || item.slug === normalizeSlug(identifier)
+    )) || null;
+
+    if (selectedSubCategory && !selectedSubCategory.isActive) return null;
+    return { category: await withCategoryImages(publicCategory(category)), selectedSubCategory: selectedSubCategory && publicSubCategory(selectedSubCategory) };
+};
+
+const parseAdminListQuery = query => {
+    const page = Number(query.page || 1);
+    const limit = Number(query.limit || 100);
+    const filter = {};
+    if (query.status === "ACTIVE") filter.isActive = true;
+    if (query.status === "INACTIVE") filter.isActive = false;
+    if (query.search) {
+        const search = new RegExp(escapeRegex(query.search.trim()), "i");
+        filter.$or = [{ name: search }, { slug: search }];
+    }
+    const sort = query.sort === "name_asc" ? { name: 1, _id: 1 }
+        : query.sort === "name_desc" ? { name: -1, _id: 1 }
+        : query.sort === "newest" ? { createdAt: -1, _id: -1 }
+        : { displayOrder: 1, name: 1, _id: 1 };
+    return { page, limit, skip: (page - 1) * limit, filter, sort };
+};
+
+const attachAdminCategoryCounts = async categories => {
+    if (!categories.length) return [];
+    const categoryIds = categories.flatMap(category => [category._id, ...(category.subCategories || []).map(item => item._id)]);
+    const countRows = await Product.collection.aggregate([
+        { $match: { isDeleted: { $ne: true }, categoryId: { $in: categoryIds } } },
+        { $group: { _id: "$categoryId", productsCount: { $sum: 1 } } }
+    ]).toArray();
+    const counts = new Map(countRows.map(row => [String(row._id), row.productsCount]));
+    return categories.map(category => {
+        const subCategories = (category.subCategories || []).map(item => ({
+            ...item,
+            productsCount: counts.get(String(item._id)) || 0
+        }));
+        return {
+            ...category,
+            productsCount: (counts.get(String(category._id)) || 0)
+                + subCategories.reduce((total, item) => total + item.productsCount, 0),
+            subCategories
+        };
+    });
+};
+
+// GET /api/categories/admin — includes inactive parents and embedded children.
+const getAdminCategories = async (req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    try {
+        const { page, limit, skip, filter, sort } = parseAdminListQuery(req.query);
+        const [rows, total] = await Promise.all([
+            Category.find(filter).sort(sort).skip(skip).limit(limit).lean(),
+            Category.countDocuments(filter)
+        ]);
+        const categories = await Promise.all((await attachAdminCategoryCounts(rows)).map(row => withCategoryImages(row)));
+        return res.json({ success: true, count: categories.length, total, page, limit,
+            pages: Math.ceil(total / limit), categories, data: categories });
+    } catch (error) { return next(error); }
+};
+
+// GET /api/categories/admin/:id — returns the complete editable hierarchy.
+const getAdminCategoryById = async (req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    try {
+        const category = await Category.findById(req.params.id).lean();
+        if (!category) return res.status(404).json({ success: false, message: "Category not found" });
+        const [row] = await attachAdminCategoryCounts([category]);
+        const withCounts = await withCategoryImages(row);
+        return res.json({ success: true, category: withCounts, data: withCounts });
+    } catch (error) { return next(error); }
+};
 
 // GET /api/categories
-const getAllCategories = async (req, res) => {
+const getAllCategories = async (req, res, next) => {
     try {
-        const categories = await Category.find().sort({ name: 1, title: 1 }).lean();
-        res.json({
-            success: true,
-            count: categories.length,
-            categories,
-            data: categories
-        });
+        const rows = await Category.find({ isActive: true })
+            .sort({ displayOrder: 1, name: 1, _id: 1 })
+            .lean();
+        const categories = await Promise.all(rows.map(row => withCategoryImages(publicCategory(row))));
+
+        return res.json({ success: true, count: categories.length, categories, data: categories });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return next(error);
     }
 };
 
 // GET /api/categories/:id
-const getCategoryById = async (req, res) => {
+const getCategoryById = async (req, res, next) => {
     try {
-        const cleanId = (req.params.id || "").trim();
-        let category = null;
+        const identifier = String(req.params.id || "").trim();
+        const result = await findPublicCategory(identifier);
+        if (!result) return res.status(404).json({ success: false, message: "Category not found" });
 
-        if (mongoose.Types.ObjectId.isValid(cleanId)) {
-            category = await Category.findById(cleanId).lean();
-        }
+        const response = { success: true, category: result.category, data: result.category };
+        if (result.selectedSubCategory) response.subCategory = result.selectedSubCategory;
+        return res.json(response);
+    } catch (error) {
+        return next(error);
+    }
+};
 
-        if (!category) {
-            category = await Category.findOne({
-                $or: [
-                    { slug: cleanId },
-                    { slug: new RegExp(`^${cleanId}$`, "i") },
-                    { name: new RegExp(`^${cleanId}$`, "i") },
-                    { title: new RegExp(`^${cleanId}$`, "i") }
-                ]
-            }).lean();
-        }
-
-        if (!category) {
-            // Also check collections
-            let col = null;
-            if (mongoose.Types.ObjectId.isValid(cleanId)) {
-                col = await Collection.findById(cleanId).lean();
-            }
-            if (!col) {
-                col = await Collection.findOne({
-                    $or: [
-                        { slug: cleanId },
-                        { slug: new RegExp(`^${cleanId}$`, "i") },
-                        { name: new RegExp(`^${cleanId}$`, "i") }
-                    ]
-                }).lean();
-            }
-
-            if (col) {
-                return res.json({
-                    success: true,
-                    category: {
-                        _id: col._id,
-                        id: col._id,
-                        name: col.name,
-                        title: col.name,
-                        slug: col.slug,
-                        bannerImage: col.bannerImage || "",
-                        image: col.bannerImage || ""
-                    },
-                    data: {
-                        _id: col._id,
-                        id: col._id,
-                        name: col.name,
-                        title: col.name,
-                        slug: col.slug,
-                        bannerImage: col.bannerImage || "",
-                        image: col.bannerImage || ""
-                    }
-                });
-            }
-
-            return res.status(404).json({ success: false, message: "Category not found" });
-        }
-
-        res.json({
-            success: true,
-            category,
-            data: category
+// Existing protected admin route; customer work only relies on the public routes above.
+const createCategory = async (req, res, next) => {
+    try {
+        const payload = categoryPayload(req.body || {});
+        const created = await withTaxonomyWrite(async session => {
+            await assertCategorySlugsAvailable(payload, null, session);
+            return new Category(payload).save({ session });
         });
+        const [withCount] = await attachAdminCategoryCounts([created.toObject()]);
+        const category = await withCategoryImages(withCount, signCommittedTaxonomyImage);
+        return res.status(201).json({ success: true, category, data: category });
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return next(error);
     }
 };
 
-// POST /api/categories (Admin Only)
-const createCategory = async (req, res) => {
+const updateCategory = async (req, res, next) => {
     try {
-        const data = { ...req.body };
-        delete data._id;
-        delete data.id;
-
-        if (!data.name) {
-            return res.status(400).json({ success: false, message: "Category name is required" });
-        }
-
-        let slug = data.slug || data.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-        const existing = await Category.findOne({ slug });
-        if (existing) {
-            slug = `${slug}-${Date.now()}`;
-        }
-
-        const bannerImg = data.bannerImage || data.imageUrl || data.image || "";
-
-        let subCategories = data.subCategories || [];
-        if (typeof subCategories === "string") {
-            subCategories = subCategories
-                .split(",")
-                .map(s => s.trim())
-                .filter(Boolean)
-                .map(name => ({ name }));
-        } else if (Array.isArray(subCategories)) {
-            subCategories = subCategories.map(s => {
-                if (typeof s === "string") return { name: s };
-                return s;
-            });
-        }
-
-        const category = new Category({
-            name: data.name,
-            title: data.title || data.name,
-            slug,
-            handle: slug,
-            description: data.description || "",
-            imageUrl: bannerImg,
-            image: bannerImg,
-            bannerImage: bannerImg,
-            bannerTitle: data.bannerTitle || data.title || data.name,
-            iconImage: data.iconImage || "",
-            cataloguePdf: data.cataloguePdf || "",
-            stripBanner: data.stripBanner || "",
-            subCategories
+        const identifier = String(req.params.id || "").trim();
+        const categoryDoc = await withTaxonomyWrite(async session => {
+            const doc = await Category.findOne(categoryRootLookup(identifier)).session(session);
+            if (!doc) throw httpError("Category not found", 404);
+            const payload = categoryPayload(req.body || {}, doc.toObject());
+            const retainedIds = new Set(payload.subCategories.map(item => String(item._id)));
+            const removedIds = doc.subCategories.filter(item => !retainedIds.has(String(item._id))).map(item => item._id);
+            if (removedIds.length && await Product.exists({ categoryId: { $in: removedIds } }).session(session)) {
+                throw httpError("Referenced subcategories cannot be removed", 409);
+            }
+            await assertCategorySlugsAvailable(payload, doc._id, session);
+            doc.set(payload);
+            return doc.save({ session });
         });
-
-        await category.save();
-        res.status(201).json({ success: true, category, data: category });
+        const [withCount] = await attachAdminCategoryCounts([categoryDoc.toObject()]);
+        const category = await withCategoryImages(withCount, signCommittedTaxonomyImage);
+        return res.json({ success: true, category, data: category });
     } catch (error) {
-        console.error("❌ createCategory error:", error);
-        res.status(500).json({ success: false, message: error.message });
+        return next(error);
     }
 };
 
-// PUT /api/categories/:id (Admin Only)
-const updateCategory = async (req, res) => {
+const deleteCategory = async (req, res, next) => {
     try {
-        const { id } = req.params;
-        const data = { ...req.body };
-
-        // Strip immutable ID fields so MongoDB findOneAndUpdate does not fail
-        delete data._id;
-        delete data.id;
-
-        let query = {};
-        if (mongoose.Types.ObjectId.isValid(id)) {
-            query = { _id: new mongoose.Types.ObjectId(id) };
-        } else {
-            query = { slug: id };
-        }
-
-        // Synchronize banner image fields
-        const bannerImg = data.bannerImage || data.imageUrl || data.image || "";
-        if (bannerImg) {
-            data.bannerImage = bannerImg;
-            data.imageUrl = bannerImg;
-            data.image = bannerImg;
-        }
-
-        if (data.subCategories && typeof data.subCategories === "string") {
-            data.subCategories = data.subCategories
-                .split(",")
-                .map(s => s.trim())
-                .filter(Boolean)
-                .map(name => ({ name }));
-        } else if (Array.isArray(data.subCategories)) {
-            data.subCategories = data.subCategories.map(s => {
-                if (typeof s === "string") return { name: s };
-                const subObj = { ...s };
-                if (subObj._id && !mongoose.Types.ObjectId.isValid(subObj._id)) {
-                    delete subObj._id;
-                }
-                if (subObj.id && !mongoose.Types.ObjectId.isValid(subObj.id)) {
-                    delete subObj.id;
-                }
-                return subObj;
-            });
-        }
-
-        const category = await Category.findOneAndUpdate(query, { $set: data }, { new: true, runValidators: true });
-        if (!category) {
-            return res.status(404).json({ success: false, message: "Category not found" });
-        }
-
-        res.json({ success: true, category, data: category });
+        const identifier = String(req.params.id || "").trim();
+        await withTaxonomyWrite(async session => {
+            const category = await Category.findOne(categoryRootLookup(identifier)).session(session);
+            if (!category) throw httpError("Category not found", 404);
+            const categoryIds = [category._id, ...category.subCategories.map(item => item._id)];
+            if (await Product.exists({ categoryId: { $in: categoryIds } }).session(session)) {
+                throw httpError("Category cannot be deleted while products reference it", 409, "CATEGORY_IN_USE");
+            }
+            await category.deleteOne({ session });
+        });
+        return res.json({ success: true, message: "Category deleted successfully" });
     } catch (error) {
-        console.error("❌ updateCategory error:", error);
-        res.status(500).json({ success: false, message: error.message });
-    }
-};
-
-// DELETE /api/categories/:id (Admin Only)
-const deleteCategory = async (req, res) => {
-    try {
-        const { id } = req.params;
-        let query = {};
-        if (mongoose.Types.ObjectId.isValid(id)) {
-            query = { _id: new mongoose.Types.ObjectId(id) };
-        } else {
-            query = { slug: id };
-        }
-
-        const category = await Category.findOneAndDelete(query);
-        if (!category) {
-            return res.status(404).json({ success: false, message: "Category not found" });
-        }
-
-        res.json({ success: true, message: "Category deleted successfully" });
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        return next(error);
     }
 };
 
 module.exports = {
     getAllCategories,
     getCategoryById,
+    getAdminCategories,
+    getAdminCategoryById,
     createCategory,
     updateCategory,
     deleteCategory

@@ -1,134 +1,135 @@
 const Coupon = require("../models/Coupon");
+const mongoose = require("mongoose");
 
-// GET /api/coupons
-// Query params: ?page=1&limit=20&search=EBS&status=active
-const getAllCoupons = async (req, res) => {
+function payload(body) {
+    const allowed = ["code", "valueType", "value", "minimumPurchase", "status", "startDate", "endDate"];
+    if (!body || typeof body !== "object" || Array.isArray(body) || !Object.keys(body).length
+        || Object.keys(body).some(key => !allowed.includes(key))) {
+        throw Object.assign(new Error("Unsupported coupon fields"), { status: 400 });
+    }
+    const data = { ...body };
+    for (const key of ["value", "minimumPurchase"]) {
+        if (data[key] !== undefined && !Number.isFinite(data[key])) {
+            throw Object.assign(new Error(key + " must be a number"), { status: 400 });
+        }
+    }
+    for (const key of ["startDate", "endDate"]) {
+        const value = data[key];
+        if (value === undefined || (key === "endDate" && value === null)) continue;
+        if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(value) || !Number.isFinite(Date.parse(value))
+            || new Date(value.slice(0, 10)).toISOString().slice(0, 10) !== value.slice(0, 10)) {
+            throw Object.assign(new Error(key + " must be a valid ISO date"), { status: 400 });
+        }
+    }
+    for (const field of ["code", "valueType", "status"]) {
+        if (data[field] !== undefined) {
+            if (typeof data[field] !== "string") throw Object.assign(new Error("Invalid coupon field"), { status: 400 });
+            data[field] = data[field].trim().toUpperCase();
+        }
+    }
+    return data;
+}
+const findCoupon = async id => {
+    const ids = mongoose.isValidObjectId(id) ? [id, new mongoose.Types.ObjectId(id)] : [id];
+    return await Coupon.findOne({ _id: { $in: ids } })
+        || Coupon.findOne({ code: id.trim().toUpperCase() });
+};
+
+const publicFields = "code valueType value minimumPurchase status startDate endDate";
+function availableCouponFilter(now = new Date()) {
+    return { status: "ACTIVE", startDate: { $lte: now }, $or: [{ endDate: null }, { endDate: { $gte: now } }] };
+}
+
+const getAllCoupons = async (req, res, next) => {
     try {
-        const { page = 1, limit = 20, search, status } = req.query;
-
+        const page = Number(req.query.page || 1), limit = Number(req.query.limit || 20);
+        const filter = availableCouponFilter();
+        if (req.query.status && req.query.status.toUpperCase() !== "ACTIVE") filter._id = { $in: [] };
+        if (req.query.search) filter.$text = { $search: req.query.search };
+        const [data, total] = await Promise.all([Coupon.find(filter).select(publicFields).sort({ createdAt: -1, _id: 1 }).skip((page - 1) * limit).limit(limit).lean(), Coupon.countDocuments(filter)]);
+        return res.json({ success: true, count: data.length, coupons: data, data, total, page, pages: Math.ceil(total / limit) });
+    } catch (error) { return next(error); }
+};
+const getCouponByCode = async (req, res, next) => {
+    try {
+        const coupon = await Coupon.findOne({ ...availableCouponFilter(), code: req.params.code.trim().toUpperCase() }).select(publicFields).lean();
+        if (!coupon) return res.status(404).json({ success: false, message: "Coupon not found" });
+        return res.json({ success: true, coupon, data: coupon });
+    } catch (error) { return next(error); }
+};
+const getAdminCoupons = async (req, res, next) => {
+    try {
+        const { search, status, page = 1, limit = 20 } = req.query;
+        const now = new Date();
         const filter = {};
-        if (status) filter.status = status;
-        if (search) filter.$text = { $search: search };
-
-        const skip = (Number(page) - 1) * Number(limit);
-
-        const [coupons, total] = await Promise.all([
-            Coupon.find(filter)
-                .sort({ createdAt: -1 })
-                .skip(skip)
-                .limit(Number(limit)),
-            Coupon.countDocuments(filter)
+        if (search?.trim()) filter.code = new RegExp(search.trim().replace(/[.*+?^$(){}|[\]\\]/g, "\\$&"), "i");
+        const currentWindow = { $or: [{ endDate: null }, { endDate: { $gte: now } }] };
+        if (status === "ACTIVE") Object.assign(filter, availableCouponFilter(now));
+        if (status === "INACTIVE") Object.assign(filter, currentWindow, { status: "INACTIVE" });
+        if (status === "SCHEDULED") Object.assign(filter, currentWindow, { status: "ACTIVE", startDate: { $gt: now } });
+        if (status === "EXPIRED") filter.$or = [{ status: "EXPIRED" }, { endDate: { $lt: now } }];
+        const [total, activeCount, scheduledCount, inactiveCount, expiredCount, redemptionsAgg] = await Promise.all([
+            Coupon.countDocuments(filter),
+            Coupon.countDocuments(availableCouponFilter(now)),
+            Coupon.countDocuments({ ...currentWindow, status: "ACTIVE", startDate: { $gt: now } }),
+            Coupon.countDocuments({ ...currentWindow, status: "INACTIVE" }),
+            Coupon.countDocuments({ $or: [{ status: "EXPIRED" }, { endDate: { $lt: now } }] }),
+            Coupon.aggregate([{ $group: { _id: null, totalRedemptions: { $sum: "$timesUsed" } } }]),
         ]);
-
+        const totalCoupons = activeCount + scheduledCount + inactiveCount + expiredCount;
+        const totalRedemptions = redemptionsAgg?.[0]?.totalRedemptions ?? 0;
+        const skip = (page - 1) * limit;
+        const coupons = skip >= total ? [] : await Coupon.find(filter)
+            .select(publicFields + " timesUsed createdAt updatedAt")
+            .sort({ createdAt: -1, _id: -1 }).skip(skip).limit(Number(limit)).lean();
+        const data = coupons.map(coupon => ({
+            ...coupon,
+            effectiveStatus: coupon.status === "EXPIRED" || (coupon.endDate && coupon.endDate < now) ? "EXPIRED"
+                : coupon.status === "ACTIVE" && coupon.startDate > now ? "SCHEDULED" : coupon.status
+        }));
         res.json({
             success: true,
-            total,
+            data,
             page: Number(page),
-            pages: Math.ceil(total / Number(limit)),
-            data: coupons
+            limit: Number(limit),
+            total,
+            pages: Math.ceil(total / limit),
+            summary: {
+                totalCoupons,
+                activeCount,
+                scheduledCount,
+                inactiveCount,
+                expiredCount,
+                totalRedemptions,
+            },
         });
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
+    } catch (error) { next(error); }
 };
-
-// GET /api/coupons/:code
-const getCouponByCode = async (req, res) => {
+const createCoupon = async (req, res, next) => {
     try {
-        const { code } = req.params;
-        const coupon = await Coupon.findOne({ code: code.toUpperCase() });
-
-        if (!coupon) {
+        const data = payload(req.body);
+        if (data.startDate === undefined) data.startDate = new Date();
+        const coupon = await Coupon.create(data);
+        return res.status(201).json({ success: true, data: coupon });
+    } catch (error) { return next(error); }
+};
+const updateCoupon = async (req, res, next) => {
+    try {
+        const data = payload(req.body);
+        const coupon = await findCoupon(req.params.id);
+        if (!coupon) return res.status(404).json({ success: false, message: "Coupon not found" });
+        coupon.set(data);
+        await coupon.save();
+        return res.json({ success: true, coupon, data: coupon });
+    } catch (error) { return next(error); }
+};
+const deleteCoupon = async (req, res, next) => {
+    try {
+        const coupon = await findCoupon(req.params.id);
+        if (!coupon || !await Coupon.findOneAndDelete({ _id: coupon._id })) {
             return res.status(404).json({ success: false, message: "Coupon not found" });
         }
-        res.json({ success: true, data: coupon });
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
+        return res.json({ success: true, message: "Coupon deleted successfully" });
+    } catch (error) { return next(error); }
 };
-
-// POST /api/coupons
-const createCoupon = async (req, res) => {
-    try {
-        const couponData = req.body;
-        if (!couponData.code) {
-            return res.status(400).json({ success: false, message: "Coupon code is required" });
-        }
-
-        couponData.code = couponData.code.toUpperCase().trim();
-
-        // Check if coupon code already exists
-        const existing = await Coupon.findOne({ code: couponData.code });
-        if (existing) {
-            return res.status(400).json({ success: false, message: "Coupon code already exists" });
-        }
-
-        if (!couponData.startDate) {
-            couponData.startDate = new Date();
-        }
-
-        const newCoupon = new Coupon(couponData);
-        await newCoupon.save();
-
-        res.status(201).json({ success: true, data: newCoupon });
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
-};
-
-// PUT /api/coupons/:id (Admin Only)
-const updateCoupon = async (req, res) => {
-    try {
-        const { id } = req.params;
-        const data = { ...req.body };
-        delete data._id;
-        delete data.id;
-        const mongoose = require("mongoose");
-
-        let query = {};
-        if (mongoose.Types.ObjectId.isValid(id)) {
-            query = { _id: new mongoose.Types.ObjectId(id) };
-        } else {
-            query = { code: id.toUpperCase().trim() };
-        }
-
-        if (data.code) {
-            data.code = data.code.toUpperCase().trim();
-        }
-
-        const coupon = await Coupon.findOneAndUpdate(query, { $set: data }, { new: true, runValidators: true });
-        if (!coupon) {
-            return res.status(404).json({ success: false, message: "Coupon not found" });
-        }
-
-        res.json({ success: true, coupon, data: coupon });
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
-};
-
-// DELETE /api/coupons/:id (Admin Only)
-const deleteCoupon = async (req, res) => {
-    try {
-        const { id } = req.params;
-        const mongoose = require("mongoose");
-
-        let query = {};
-        if (mongoose.Types.ObjectId.isValid(id)) {
-            query = { _id: new mongoose.Types.ObjectId(id) };
-        } else {
-            query = { code: id.toUpperCase().trim() };
-        }
-
-        const coupon = await Coupon.findOneAndDelete(query);
-        if (!coupon) {
-            return res.status(404).json({ success: false, message: "Coupon not found" });
-        }
-
-        res.json({ success: true, message: "Coupon deleted successfully" });
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
-};
-
-module.exports = { getAllCoupons, getCouponByCode, createCoupon, updateCoupon, deleteCoupon };
+module.exports = { getAllCoupons, getAdminCoupons, getCouponByCode, createCoupon, updateCoupon, deleteCoupon };
