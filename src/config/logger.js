@@ -6,6 +6,10 @@ const FIELD_ALLOWLIST = new Set([
     "durationMs",
     "errorName",
     "errorCode",
+    "reason",
+    "cleanup",
+    "timeoutMs",
+    "timedOut",
 ]);
 
 const STRING_LIMITS = {
@@ -14,6 +18,8 @@ const STRING_LIMITS = {
     route: 200,
     errorName: 64,
     errorCode: 40,
+    reason: 40,
+    cleanup: 64,
 };
 
 function safeField(key, value) {
@@ -25,6 +31,8 @@ function safeField(key, value) {
     }
     if (key === "status") return Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
     if (key === "durationMs") return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+    if (key === "timeoutMs") return Number.isInteger(value) && value > 0 && value <= 60000 ? value : undefined;
+    if (key === "timedOut") return typeof value === "boolean" ? value : undefined;
     return undefined;
 }
 

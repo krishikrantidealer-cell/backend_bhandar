@@ -16,4 +16,5 @@ const ShipmentWebhookEventSchema = new mongoose.Schema({
 
 ShipmentWebhookEventSchema.index({ provider: 1, eventId: 1 }, { unique: true });
 
-module.exports = mongoose.model("ShipmentWebhookEvent", ShipmentWebhookEventSchema, "shipment_webhook_events");
+require("./operationalRecord")(ShipmentWebhookEventSchema, "shipment_webhook_event", "counters");
+module.exports = mongoose.model("ShipmentWebhookEvent", ShipmentWebhookEventSchema);

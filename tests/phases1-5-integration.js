@@ -10,8 +10,8 @@ const { WebSocket } = require("ws");
 
 // Unique database and Redis prefix: this suite never writes application data.
 const run = randomUUID().replaceAll("-", "");
-const database = `kb_verify_${run}`;
-const prefix = `${database}:`;
+const { database, connectTestDatabase, releaseTestDatabase } = require("./test-database");
+const prefix = `${database}:${run}:`;
 const releaseVerification = process.argv.includes("--release");
 const part1Only = process.argv.includes("--part1");
 const part3Catalog = process.argv.includes("--part3-catalog");
@@ -40,7 +40,7 @@ let redisUnavailable = false;
 function check(actual, expected, message) { assert.deepEqual(actual, expected, message); checks += 1; }
 
 async function main() {
-    await mongoose.connect(process.env.MONGODB_URI || process.env.MONGO_URI, { dbName: database, serverSelectionTimeoutMS: 15000 });
+    await connectTestDatabase();
     assert.equal(mongoose.connection.name, database);
     const redisConfig = require("../src/config/redis");
     redis = await redisConfig.getRedisClient();
@@ -59,6 +59,7 @@ async function main() {
     redisConfig.getRedisClient = async () => scoped;
     const app = require("../src/app");
     const Customer = require("../src/models/Customer");
+    const CustomerStatusAudit = require("../src/models/CustomerStatusAudit");
     const Product = require("../src/models/Product");
     const Category = require("../src/models/Category");
     const Collection = require("../src/models/Collection");
@@ -69,10 +70,11 @@ async function main() {
     const Review = require("../src/models/Review");
     const ReviewMediaAsset = require("../src/models/ReviewMediaAsset");
     const Blog = require("../src/models/Blog");
+    const AdminMediaCleanup = require("../src/models/AdminMediaCleanup");
     const Banner = require("../src/models/Banner");
     const { Counter, getNextSequence } = require("../src/models/Counter");
     const auth = require("../src/controllers/authController");
-    for (const model of [Customer, Product, Category, Collection, Coupon, Cart, Wishlist, Counter, Order, Review, ReviewMediaAsset, Blog, Banner]) await model.createIndexes();
+    for (const model of [Customer, CustomerStatusAudit, Product, Category, Collection, Coupon, Cart, Wishlist, Counter, Order, Review, ReviewMediaAsset, AdminMediaCleanup, Blog, Banner]) await model.createIndexes();
     if (process.argv.includes("--account-preview")) {
         const password = "LocalProfilePreview!123";
         await Customer.create({
@@ -530,6 +532,8 @@ async function main() {
     check((await http("POST", "/api/blogs", blogPayload)).status, 401);
     check((await http("GET", "/api/blogs/admin")).status, 401);
     check((await http("POST", "/api/blogs", { ...blogPayload, createdBy: "spoof" }, admin)).status, 400);
+    check((await http("POST", "/api/blogs", { ...blogPayload, deficiencyTable: { title: "Incomplete", headers: ["Only one"], rows: [] } }, admin)).status, 400);
+    check((await http("POST", "/api/blogs", { ...blogPayload, causes: [{ title: "Cause", desc: "Text", extra: "not supported" }] }, admin)).status, 400);
     const invalidBlog = structuredClone(blogPayload);
     invalidBlog.content.body.content[0].content[0].marks = [{ type: "link", attrs: { href: "javascript:void(0)" } }];
     check((await http("POST", "/api/blogs", invalidBlog, admin)).status, 400);
@@ -537,6 +541,9 @@ async function main() {
     const newBlog = await http("POST", "/api/blogs", blogPayload, admin);
     check(newBlog.status, 201, JSON.stringify(newBlog.body));
     const blogId = newBlog.body.blog._id;
+    const blogVersion = newBlog.body.blog.__v;
+    check((await http("PUT", `/api/blogs/${blogId}`, { version: blogVersion, summary: "Versioned summary" }, admin)).status, 200);
+    check((await http("PUT", `/api/blogs/${blogId}`, { version: blogVersion, summary: "Stale overwrite" }, admin)).status, 409);
     const publishPath = `/api/blogs/${blogId}/publish`;
     check(newBlog.body.blog.status, "DRAFT");
     check(newBlog.body.blog.createdBy, adminSeed.id);
@@ -548,12 +555,17 @@ async function main() {
     const soon = new Date(Date.now() + 20_000).toISOString();
     check((await http("PATCH", publishPath, { publishedAt: soon }, admin)).status, 200);
     check((await http("GET", "/api/blogs?category=Growing")).body.total, 0);
+    const scheduledBlogs = await http("GET", "/api/blogs/admin?status=SCHEDULED&search=field-guide&size=10", undefined, admin);
+    check(scheduledBlogs.status, 200);
+    check(scheduledBlogs.body.total, 1);
+    check((await http("GET", "/api/blogs/admin?status=NOT_A_STATUS", undefined, admin)).status, 400);
     const nextPublicationCache = [...keys].filter(value => value.includes("cache:blogs:v2:") && value.includes(":list:")).at(-1);
     const expiry = await redis.ttl(nextPublicationCache);
     check(expiry >= 0 && expiry < 20, true, "A cached list expires before the next scheduled publication");
     check((await http("PATCH", publishPath, {}, admin)).status, 200);
     const published = await http("GET", blogPath);
     check(published.status, 200);
+    check((await http("GET", "/api/blogs/admin?status=PUBLISHED&featured=true", undefined, admin)).body.total, 1);
     check(published.body.blog.content.body.content[0].content[0].marks, [{ type: "bold" }]);
     check(published.body.blog.recommendedProductIds, [productId]);
     check(Object.hasOwn(published.body.blog, "publishedBy"), false);
@@ -679,7 +691,7 @@ async function main() {
                 customerSnapshot: { firstName: "Second", lastName: "Buyer", phoneNumber: other.phoneNumber, email: null },
                 shippingAddress: { firstName: "Second", lastName: "Buyer", phoneNumber: other.phoneNumber, addressLine1: "Other Road", addressLine2: "", villageArea: "", city: "Karnal", state: "Haryana", country: "IN", pincode: "132001" },
                 billingAddress: { firstName: "Second", lastName: "Buyer", phoneNumber: other.phoneNumber, addressLine1: "Other Road", addressLine2: "", villageArea: "", city: "Karnal", state: "Haryana", country: "IN", pincode: "132001" },
-                items: [{ itemOrderId: "OTHER-CUSTOMER-001", productId, categoryId: String(child._id), variantId, productCode: "PTEST01", variantSku: product.variants[0].sku,
+                items: [{ itemOrderId: "OTHER-CUSTOMER-001", productId, categoryId: String(child._id), variantId, variantSku: product.variants[0].sku,
                     productSnapshot: { title: "PTEST01", variantLabel: product.variants[0].label, hsnCode: "", taxRatePercentage: 0, imageObjectName: "", categoryName: "Child" }, variantSnapshot: { label: product.variants[0].label, unit: "kg", packSize: 1, packSizeUnit: "kg", packQuantity: 1 },
                     quantity: 1, listPrice: 100, discountAmount: 0, discountPercentage: 0, unitPrice: 100, taxAmount: 0, lineTotal: 100, advanceAllocatedAtCheckout: 100, codDueAtCheckout: 0, itemStatus: "PENDING" }],
                 fulfillments: [], financialSummary: { currency: "INR", grossMerchandiseValue: 100, discountTotal: 0, taxTotal: 0, deliveryCharges: 0, codCharges: 0, originalOrderTotal: 100, advanceAmountDue: 100, onlineAmountCaptured: 0, netOnlineAmountRetained: 0, codDue: 0, cancelledAmount: 0, currentOrderTotal: 100, refundedTotal: 0 },
@@ -825,10 +837,45 @@ async function main() {
         const otherHistory = await http("GET", `/api/customers/${other._id}/orders`, undefined, admin);
         check(otherHistory.body.data.map(order => order.orderNumber), phase6Foundation ? ["OTHER-CUSTOMER"] : []);
         check((await http("GET", `/api/customers/${new mongoose.Types.ObjectId()}/orders`, undefined, admin)).status, 404);
+        const blockCustomer = await http("PATCH", `/api/customers/${id}/status`, { accountStatus: "BLOCKED" }, admin);
+        check(blockCustomer.status, 200);
+        check(blockCustomer.body.data.accountStatus, "BLOCKED");
+        const statusAudit = await CustomerStatusAudit.findOne({ customerId: String(id), newStatus: "BLOCKED" }).lean();
+        check(statusAudit?.previousStatus, "ACTIVE", "Admin status transition must persist its prior status");
+        check(statusAudit?.actorRole, "ADMIN", "Admin status audit must identify its actor role");
+        check((await http("GET", "/api/customers/me", undefined, token)).status, 401, "Blocking must revoke the customer's access token");
+        const refreshCookie = verified.headers.get("set-cookie");
+        check(Boolean(refreshCookie), true, "OTP verification must create a refresh cookie for the revocation check");
+        const refreshBlocked = await fetch(`${baseUrl}/api/auth/refresh`, {
+            method: "POST",
+            headers: {
+                cookie: refreshCookie.split(";")[0],
+                "X-CSRF-Token": verified.body.csrfToken,
+            }
+        });
+        check(refreshBlocked.status, 401, "Inactive customer refresh must be rejected after valid CSRF verification");
+        check(refreshBlocked.body.code, "REFRESH_INVALID", "Blocking must revoke the customer's refresh session");
+        const historyAfterDelete = await http("GET", `${historyEndpoint}?limit=1`, undefined, admin);
+        check(historyAfterDelete.status, 200);
+        check(historyAfterDelete.body.data[0].orderNumber, persistedOrder.orderNumber);
+        const suspended = await http("PATCH", `/api/customers/${id}/status`, { accountStatus: "SUSPENDED" }, admin);
+        check(suspended.status, 200);
+        check(suspended.body.data.accountStatus, "SUSPENDED");
+        const noRestore = await http("PATCH", `/api/customers/${id}/status`, { accountStatus: "ACTIVE" }, admin);
+        check(noRestore.status, 409, "Permanent suspension cannot be restored");
+        const missingConfirmation = await http("DELETE", `/api/customers/${id}`, {}, admin);
+        check(missingConfirmation.status, 400, "Permanent deletion requires explicit confirmation");
+        const deletedCustomer = await http("DELETE", `/api/customers/${id}`, { confirmation: "DELETE" }, admin);
+        check(deletedCustomer.status, 204, "Only a suspended customer can be permanently deleted");
+        check(await Customer.findByAnyId(id), null, "Permanent deletion removes the customer record");
+        const retainedOrder = await Order.findOne({ orderNumber: persistedOrder.orderNumber }).lean();
+        check(retainedOrder.customerSnapshot.phoneNumber, phone, "Permanent deletion retains the order customer snapshot");
+        const deletionAudit = await CustomerStatusAudit.findOne({ customerId: String(id), newStatus: "DELETED" }).lean();
+        check(deletionAudit?.previousStatus, "SUSPENDED", "Permanent deletion is audited");
         check(persistedOrder.coupon.discountAmount, 44);
         check(persistedOrder.financialSummary.currentOrderTotal, 176);
         check(persistedOrder.items[0].categoryId, String(child._id));
-        check(persistedOrder.items[0].productCode, productId);
+        check(persistedOrder.items[0].productId, productId);
         check(persistedOrder.items[0].variantSku, product.variants[0].sku);
         check(Object.hasOwn(persistedOrder.items[0], "productSku"), false);
         check(Object.hasOwn(cod.body.order.items[0], "productSku"), false);
@@ -1161,6 +1208,5 @@ main().catch(error => { console.error(error); process.exitCode = 1; }).finally(a
     if (dashboardPeer) await new Promise(resolve => dashboardPeer.close(resolve));
     if (server) await new Promise(resolve => server.close(resolve));
     if (redis?.isReady) { if (keys.size) await redis.del([...keys]); await redis.quit(); }
-    if (mongoose.connection.readyState === 1 && mongoose.connection.name === database && /^kb_verify_[a-f0-9]{32}$/.test(database)) await mongoose.connection.dropDatabase();
-    await mongoose.disconnect();
+    await releaseTestDatabase();
 });

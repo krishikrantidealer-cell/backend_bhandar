@@ -7,8 +7,8 @@ const bcrypt = require("bcryptjs");
 
 test("Module 7: Admin shipment operations, Shiprocket/Velocity adapters, webhooks, and customer-safe tracking", async (t) => {
     const run = randomUUID().replaceAll("-", "");
-    const database = `kb_verify_m7_${run}`;
-    const prefix = `${database}:`;
+    const { database, connectTestDatabase, releaseTestDatabase } = require("./test-database");
+    const prefix = `${database}:${run}:`;
     const trackedKeys = new Set();
 
     const envBackup = {
@@ -39,10 +39,7 @@ test("Module 7: Admin shipment operations, Shiprocket/Velocity adapters, webhook
     delete process.env.VELOCITY_PICKUP_PINCODE;
     delete process.env.VELOCITY_WEBHOOK_SECRET;
 
-    await mongoose.connect(process.env.MONGODB_URI || process.env.MONGO_URI, {
-        dbName: database,
-        serverSelectionTimeoutMS: 15000,
-    });
+    await connectTestDatabase();
     const redisConfig = require("../src/config/redis");
     const rawRedis = await redisConfig.getRedisClient();
     const originalGetRedisClient = redisConfig.getRedisClient;
@@ -200,10 +197,7 @@ test("Module 7: Admin shipment operations, Shiprocket/Velocity adapters, webhook
             if (trackedKeys.size) await rawRedis.del([...trackedKeys]);
             await rawRedis.quit();
         }
-        if (mongoose.connection.readyState === 1 && mongoose.connection.name === database) {
-            await mongoose.connection.dropDatabase();
-        }
-        await mongoose.disconnect();
+        await releaseTestDatabase();
     });
 
     const http = async (method, path, body, token, headers = {}) => {

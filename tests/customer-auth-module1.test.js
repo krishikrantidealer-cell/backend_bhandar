@@ -32,8 +32,8 @@ test("TRUST_PROXY rejects arbitrary forwarded headers and validates hop counts/C
 
 test("Module 1: OTP abuse controls, atomic verification, simultaneous refresh, logout and role boundaries", async (t) => {
     const run = randomUUID().replaceAll("-", "");
-    const database = `kb_verify_m1_${run}`;
-    const prefix = `${database}:`;
+    const { database, connectTestDatabase, releaseTestDatabase } = require("./test-database");
+    const prefix = `${database}:${run}:`;
     const trackedKeys = new Set();
 
     const envBackup = {
@@ -54,7 +54,7 @@ test("Module 1: OTP abuse controls, atomic verification, simultaneous refresh, l
     process.env.OTP_SEND_IP_MAX = "4";
     process.env.OTP_GLOBAL_SMS_MAX = "6";
 
-    await mongoose.connect(process.env.MONGODB_URI || process.env.MONGO_URI, { dbName: database, serverSelectionTimeoutMS: 15000 });
+    await connectTestDatabase();
     const redisConfig = require("../src/config/redis");
     const rawRedis = await redisConfig.getRedisClient();
     const originalGetRedisClient = redisConfig.getRedisClient;
@@ -122,10 +122,7 @@ test("Module 1: OTP abuse controls, atomic verification, simultaneous refresh, l
             if (trackedKeys.size) await rawRedis.del([...trackedKeys]);
             await rawRedis.quit();
         }
-        if (mongoose.connection.readyState === 1 && mongoose.connection.name === database) {
-            await mongoose.connection.dropDatabase();
-        }
-        await mongoose.disconnect();
+        await releaseTestDatabase();
     });
 
     async function http(method, path, body, token, headers = {}) {
@@ -268,7 +265,7 @@ test("Module 1: OTP abuse controls, atomic verification, simultaneous refresh, l
     }
     assert.equal((await http("POST", "/api/auth/refresh", {}, null, { Cookie: cookie4, "X-CSRF-Token": csrf4 })).status, 401);
 
-    // 11. Blocked / Suspended / Deleted customer handling
+    // 11. Blocked / permanently suspended customer handling
     const otp5 = logged.find((line) => line.includes("0005"))?.match(/otp=(\d{6})/)?.[1];
     assert.ok(otp5);
     const login5 = await http("POST", "/api/auth/verify-otp", { phone: "9876500005", otp: otp5 });
@@ -277,22 +274,31 @@ test("Module 1: OTP abuse controls, atomic verification, simultaneous refresh, l
     const csrf5 = login5.body.csrfToken;
     const token5 = login5.body.token;
 
-    for (const status of ["BLOCKED", "SUSPENDED", "DELETED"]) {
+    for (const status of ["BLOCKED", "SUSPENDED"]) {
         await Customer.updateOne({ _id: new mongoose.Types.ObjectId(login5.body.customer._id) }, { $set: { accountStatus: status } });
         const protectedRes = await http("GET", "/api/customers/me", undefined, token5);
         assert.equal(protectedRes.status, 403);
-        assert.equal(protectedRes.body.code, "ACCOUNT_INACTIVE");
+        assert.equal(protectedRes.body.code, status === "BLOCKED" ? "ACCOUNT_BLOCKED" : "ACCOUNT_SUSPENDED");
     }
     const blockedRefresh = await http("POST", "/api/auth/refresh", {}, null, { Cookie: cookie5, "X-CSRF-Token": csrf5 });
     assert.equal(blockedRefresh.status, 401);
-    assert.equal(blockedRefresh.body.code, "ACCOUNT_INACTIVE");
+    assert.equal(blockedRefresh.body.code, "ACCOUNT_SUSPENDED");
 
     const otp6 = logged.find((line) => line.includes("0006"))?.match(/otp=(\d{6})/)?.[1];
     assert.ok(otp6);
     await Customer.create({ phoneNumber: "+919876500006", accountStatus: "SUSPENDED", role: "CUSTOMER" });
     const blockedVerify = await http("POST", "/api/auth/verify-otp", { phone: "9876500006", otp: otp6 });
     assert.equal(blockedVerify.status, 403);
-    assert.equal(blockedVerify.body.code, "ACCOUNT_INACTIVE");
+    assert.equal(blockedVerify.body.code, "ACCOUNT_SUSPENDED");
+
+    await Customer.create({ phoneNumber: "+919876500007", accountStatus: "BLOCKED", role: "CUSTOMER" });
+    await http("POST", "/api/auth/send-otp", { phone: "9876500007" });
+    const otp7 = logged.find((line) => line.includes("0007"))?.match(/otp=(\d{6})/)?.[1];
+    assert.ok(otp7);
+    const blockedLogin = await http("POST", "/api/auth/verify-otp", { phone: "9876500007", otp: otp7 });
+    assert.equal(blockedLogin.status, 403);
+    assert.equal(blockedLogin.body.code, "ACCOUNT_BLOCKED");
+    assert.equal(blockedLogin.body.message, "Your account is blocked. Contact support to access.");
 
     // 12. Customer / Admin role boundaries
     await Customer.create({

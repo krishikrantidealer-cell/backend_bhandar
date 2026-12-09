@@ -62,18 +62,27 @@ app.use(createPublicReadCapacity());
 // ===== Routes =====
 app.use([
     "/api/products", "/api/categories", "/api/customers", "/api/orders",
-    "/api/coupons", "/api/auth/verify-otp", "/api/webhooks/razorpay",
-    "/api/webhooks/shiprocket", "/api/webhooks/velocity",
+    "/api/coupons", "/api/banners", "/api/blogs", "/api/reviews",
+    "/api/admin/storefront", "/api/admin/pricing-policy", "/api/auth/verify-otp",
+    "/api/webhooks/razorpay", "/api/webhooks/shiprocket", "/api/webhooks/velocity",
 ], notifyAfterWrite(markDashboardChanged));
 app.use(["/api/products", "/api/orders", "/api/webhooks/razorpay", "/api/categories", "/api/collections"],
     notifyAfterWrite(markProductsChanged));
 app.use(["/api/products", "/api/categories", "/api/collections"], notifyAfterWrite(markTaxonomyChanged));
 app.use(["/api/orders", "/api/webhooks/razorpay", "/api/webhooks/shiprocket", "/api/webhooks/velocity"], notifyAfterWrite(markOrdersChanged));
 app.use(["/api/customers", "/api/auth/verify-otp"], notifyAfterWrite(markCustomersChanged));
-app.use(["/api/categories", "/api/collections"], notifyAfterWrite(() => invalidatePublic("taxonomy")));
+app.use("/api/customers", (req, res, next) => {
+    if (req.method === "DELETE") {
+        res.once("finish", () => {
+            if (res.statusCode >= 200 && res.statusCode < 300) void invalidatePublic("reviews", "products");
+        });
+    }
+    next();
+});
+app.use(["/api/categories", "/api/collections"], notifyAfterWrite(() => invalidatePublic("taxonomy", "banners")));
 app.use("/api/banners", notifyAfterWrite(() => invalidatePublic("banners")));
 app.use("/api/reviews", notifyAfterWrite(() => invalidatePublic("reviews", "products")));
-app.use("/api/products", notifyAfterWrite(() => invalidatePublic("reviews", "taxonomy")));
+app.use("/api/products", notifyAfterWrite(() => invalidatePublic("reviews", "taxonomy", "banners")));
 app.use("/api/blogs", notifyAfterWrite(() => invalidatePublic("blogs")));
 app.use("/api/coupons", notifyAfterWrite(() => invalidatePublic("coupons")));
 app.use("/api/products", productRoutes);
@@ -90,6 +99,7 @@ app.use("/api/upload", uploadRoutes);
 app.use("/api/reviews", reviewRoutes);
 app.use("/api/wishlist", wishlistRoutes);
 app.use("/api/blogs", blogRoutes);
+app.use("/api/storefront/home-sections", require("./routes/homeSections"));
 app.use("/api/storefront", storefrontRoutes);
 app.use("/api/admin/storefront", adminStorefrontRoutes);
 app.use("/api/checkout", checkoutPublicRoutes);
@@ -126,6 +136,7 @@ app.get("/health/ready", async (req, res) => {
     return res.status(ready ? 200 : 503).json({
         success: ready,
         status: ready ? "ready" : "not_ready",
+        storageLayout: "approved-collections-v1",
         dependencies,
         shippingQuote: getShippingQuoteStatus(process.env),
         shippingOperations: getShippingOperationsStatus(process.env),

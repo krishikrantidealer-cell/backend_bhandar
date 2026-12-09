@@ -20,16 +20,20 @@ async function registerStagedMedia({ objectName, customerId, contentType, size }
 async function claimStagedMedia(objectNames, customerId) {
     if (!objectNames.length) return [];
     const now = new Date();
-    const update = await ReviewMediaAsset.updateMany({
-        objectName: { $in: objectNames }, customerId: String(customerId), status: "STAGED", expiresAt: { $gt: now }
-    }, { $set: { status: "ATTACHING", leaseUntil: new Date(now.getTime() + ATTACH_LEASE_MS) } });
-    if (update.modifiedCount !== objectNames.length) {
-        await ReviewMediaAsset.updateMany({ objectName: { $in: objectNames }, customerId: String(customerId), status: "ATTACHING" }, {
-            $set: { status: "STAGED" }, $unset: { leaseUntil: "" }
+    try {
+        return await mongoose.connection.transaction(async session => {
+            const match = { objectName: { $in: objectNames }, customerId: String(customerId) };
+            const update = await ReviewMediaAsset.updateMany({ ...match, status: "STAGED", expiresAt: { $gt: now } },
+                { $set: { status: "ATTACHING", leaseUntil: new Date(now.getTime() + ATTACH_LEASE_MS) } }, { session });
+            if (update.modifiedCount !== objectNames.length) {
+                throw Object.assign(new Error("Review media is already in use or expired"), { code: "REVIEW_MEDIA_CLAIM_CONFLICT" });
+            }
+            return ReviewMediaAsset.find({ ...match, status: "ATTACHING" }).session(session).lean();
         });
-        return null;
+    } catch (error) {
+        if (error.code === "REVIEW_MEDIA_CLAIM_CONFLICT") return null;
+        throw error;
     }
-    return ReviewMediaAsset.find({ objectName: { $in: objectNames }, customerId: String(customerId), status: "ATTACHING" }).lean();
 }
 
 async function releaseStagedMedia(objectNames, customerId) {
@@ -125,16 +129,18 @@ async function cleanupReviewMediaBatch(limit = MAX_CLEANUP_BATCH) {
 }
 
 function startReviewMediaCleanupWorker(intervalMs = 60 * 1000) {
-    let running = false;
+    let runningTask;
     const timer = setInterval(async () => {
-        if (running || mongoose.connection.readyState !== 1) return;
-        running = true;
-        try { await cleanupReviewMediaBatch(); }
-        catch (error) { logger.error("reviews.media_cleanup_worker_failed", { errorName: error?.name }); }
-        finally { running = false; }
+        if (runningTask || mongoose.connection.readyState !== 1) return;
+        runningTask = cleanupReviewMediaBatch()
+            .catch(error => logger.error("reviews.media_cleanup_worker_failed", { errorName: error?.name }))
+            .finally(() => { runningTask = undefined; });
     }, intervalMs);
     timer.unref();
-    return () => clearInterval(timer);
+    return async () => {
+        clearInterval(timer);
+        await runningTask;
+    };
 }
 
 module.exports = {

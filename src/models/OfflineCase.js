@@ -100,7 +100,8 @@ OfflineCaseSchema.index({ orderId: 1, createdAt: -1 });
 OfflineCaseSchema.index({ status: 1, createdAt: -1 });
 OfflineCaseSchema.index({ customerId: 1, createdAt: -1 });
 
-module.exports = mongoose.model("OfflineCase", OfflineCaseSchema, "offline_cases");
+require("./operationalRecord")(OfflineCaseSchema, "offline_case", "counters");
+module.exports = mongoose.model("OfflineCase", OfflineCaseSchema);
 module.exports.CASE_TYPES = CASE_TYPES;
 module.exports.CASE_STATUSES = CASE_STATUSES;
 module.exports.SUPPORT_CHANNELS = SUPPORT_CHANNELS;

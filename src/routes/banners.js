@@ -16,7 +16,7 @@ const {
 } = require("../controllers/bannerController");
 
 const validateBannerQuery = validateRequest({ query: {
-    type: { type: "string", pattern: /^(home|hero|category|exclusive|promotional|strip|popup)$/i },
+    type: { type: "string", pattern: /^[a-z0-9_ -]{2,40}$/i },
     status: { type: "string", enum: ["ALL", "ACTIVE", "INACTIVE"] },
 } });
 

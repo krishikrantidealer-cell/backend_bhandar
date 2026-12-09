@@ -13,6 +13,7 @@ const {
     getAdminProducts,
     getAdminProductById,
     setProductFeatured,
+    restoreProduct,
     getInventoryAdjustments,
     adjustInventory,
     getFeaturedLayout,
@@ -74,6 +75,8 @@ router.put("/admin/featured-layout", authMiddleware, adminMiddleware, adminWrite
 router.get("/admin/:id", authMiddleware, adminMiddleware, validateProductId, getAdminProductById);
 router.patch("/admin/:id/featured", authMiddleware, adminMiddleware, adminWriteRateLimiter,
     validateProductId, validateFeaturedUpdate, setProductFeatured);
+router.patch("/admin/:id/restore", authMiddleware, adminMiddleware, adminWriteRateLimiter,
+    validateProductId, restoreProduct);
 router.get("/admin/:id/variants/:variantId/stock-adjustments", authMiddleware, adminMiddleware,
     validateProductAndVariant, validateInventoryHistoryQuery, getInventoryAdjustments);
 router.post("/admin/:id/variants/:variantId/stock-adjustments", authMiddleware, adminMiddleware,

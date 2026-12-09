@@ -12,7 +12,7 @@ const MIXED_CART_STRATEGIES = [
 ];
 
 const PricingPolicySchema = new mongoose.Schema({
-    key: { type: String, required: true, unique: true, default: "default", enum: ["default"] },
+    key: { type: String, required: true, default: "default", enum: ["default"] },
     policyVersion: { type: Number, required: true, default: 1, min: 1, validate: Number.isSafeInteger },
     discountBadgeRoundingMode: { type: String, enum: BADGE_ROUNDING_MODES, default: "FLOOR", required: true },
     defaultPartialPaymentPercentage: { type: Number, min: 10, max: 99, default: 10, required: true },
@@ -36,7 +36,10 @@ const PricingPolicySchema = new mongoose.Schema({
     updatedBy: { type: String, default: null, maxlength: 64 },
 }, { timestamps: true, versionKey: "version", strict: "throw", optimisticConcurrency: true });
 
-module.exports = mongoose.model("PricingPolicy", PricingPolicySchema, "pricing_policies");
+PricingPolicySchema.index({ key: 1 }, { name: "pricing_policy_unique_key", unique: true, partialFilterExpression: { recordKind: "pricing_policy" } });
+
+require("./operationalRecord")(PricingPolicySchema, "pricing_policy");
+module.exports = mongoose.model("PricingPolicy", PricingPolicySchema);
 module.exports.BADGE_ROUNDING_MODES = BADGE_ROUNDING_MODES;
 module.exports.PARTIAL_ROUNDING_MODES = PARTIAL_ROUNDING_MODES;
 module.exports.TAX_MODES = TAX_MODES;

@@ -47,7 +47,7 @@ const CustomerSchema = new mongoose.Schema({
     role: { type: String, enum: ["CUSTOMER", "ADMIN"], default: "CUSTOMER" },
     addresses: { type: [CustomerAddressSchema], default: [] },
     isProfileComplete: { type: Boolean, default: false },
-    accountStatus: { type: String, enum: ["ACTIVE", "BLOCKED", "SUSPENDED", "DELETED"], default: "ACTIVE", index: true },
+    accountStatus: { type: String, enum: ["ACTIVE", "BLOCKED", "SUSPENDED"], default: "ACTIVE", index: true },
     preferredLanguage: { type: String, enum: ["en", "hi"], default: "en" },
     totalOrders: { type: Number, min: 0, default: 0, validate: Number.isSafeInteger }
 }, {
@@ -64,6 +64,11 @@ CustomerSchema.index({ email: 1 }, { unique: true, partialFilterExpression: { em
 CustomerSchema.index({ role: 1 }, { name: "single_admin", unique: true, partialFilterExpression: { role: "ADMIN" } });
 CustomerSchema.index({ firstName: "text", lastName: "text", email: "text", phoneNumber: "text" });
 CustomerSchema.index({ createdAt: -1 });
+// Existing databases use autoIndex:false; add these through the explicit
+// dry-run-first migration rather than changing indexes during app startup.
+CustomerSchema.index({ role: 1, createdAt: -1, _id: -1 }, { name: "customer_directory_role_created" });
+CustomerSchema.index({ role: 1, accountStatus: 1, createdAt: -1, _id: -1 }, { name: "customer_directory_status_created" });
+CustomerSchema.index({ role: 1, isPhoneVerified: 1, createdAt: -1, _id: -1 }, { name: "customer_directory_phone_verified_created" });
 
 // Customer IDs from the existing database are numeric strings, while new
 // records can use ObjectIds. This query helper keeps both representations

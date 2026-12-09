@@ -1,6 +1,20 @@
-const { signCatalogImage } = require("../config/gcs");
+const { signCatalogImage, readProductImageWidth } = require("../config/gcs");
 
-function catalogImageDelivery({ optional = false } = {}) {
+const WIDTH_LOOKUP_DEADLINE_MS = 1000;
+
+async function readWidths(fields) {
+    let timer;
+    try {
+        return await Promise.race([
+            Promise.all(fields.map(readProductImageWidth)),
+            new Promise(resolve => { timer = setTimeout(() => resolve([]), WIDTH_LOOKUP_DEADLINE_MS); }),
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function catalogImageDelivery({ optional = false, includeWidths = !optional } = {}) {
     const links = new Map();
     function sign(value) {
         if (!value) return Promise.resolve(value);
@@ -13,8 +27,12 @@ function catalogImageDelivery({ optional = false } = {}) {
     async function withGallery(product) {
         const productImages = await Promise.all((product.productImages || []).map(async image => {
             const fields = ["originalObjectName", "midObjectName", "lowObjectName"];
-            const urls = await Promise.all(fields.map(field => sign(image[field])));
-            return { ...image, ...Object.fromEntries(fields.map((field, index) => [field, urls[index]])) };
+            const [urls, [mid, low]] = await Promise.all([
+                Promise.all(fields.map(field => sign(image[field]))),
+                includeWidths ? readWidths(fields.slice(1).map(field => image[field])) : [],
+            ]);
+            return { ...image, ...Object.fromEntries(fields.map((field, index) => [field, urls[index]])),
+                ...(includeWidths ? { imageWidths: { mid, low } } : {}) };
         }));
         return { ...product, productImages };
     }

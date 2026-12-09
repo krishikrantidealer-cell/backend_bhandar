@@ -97,4 +97,25 @@ function isRedisReady() {
     return Boolean(redisClient?.isReady);
 }
 
-module.exports = { getRedisClient, isRedisReady, getRedisKeyHmacSecret };
+async function closeRedisClient() {
+    const client = redisClient;
+    const connection = redisConnection;
+    redisClient = undefined;
+    redisConnection = undefined;
+
+    if (!client) return;
+    // Let an in-flight connect settle before closing so it cannot leave an
+    // open socket behind during process shutdown.
+    if (connection) await connection.catch(() => undefined);
+    if (!client.isOpen) return;
+
+    try {
+        await client.quit();
+    } catch (error) {
+        // Shutdown must continue even if Redis is already unavailable.
+        client.destroy();
+        logger.warn("dependency.redis.close_failed", { errorName: error?.name });
+    }
+}
+
+module.exports = { getRedisClient, isRedisReady, getRedisKeyHmacSecret, closeRedisClient };

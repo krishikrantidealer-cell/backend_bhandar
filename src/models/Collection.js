@@ -41,10 +41,14 @@ const CollectionSchema = new mongoose.Schema(
         description: { type: String, default: "", trim: true, maxlength: 5000 },
         priority: { type: Number, default: 0, min: 0, validate: Number.isInteger },
         isActive: { type: Boolean, default: true },
+        showInCollections: { type: Boolean, default: true },
         bannerTitle: { type: String, default: "", trim: true, maxlength: 160 },
         bannerImage: { type: String, default: "", trim: true, maxlength: 2048 },
         stripBanner: { type: String, default: "", trim: true, maxlength: 2048 },
         headingType: { type: String, enum: ["strip_banner", "text", "both"], default: "both" },
+        homepageKey: { type: String, trim: true, maxlength: 120 },
+        homepageOrder: { type: Number, min: -1, validate: Number.isInteger },
+        homepageProductOrder: { type: [mongoose.Schema.Types.ObjectId], default: undefined },
         subCollections: { type: [SubCollectionSchema], default: [] }
     },
     {

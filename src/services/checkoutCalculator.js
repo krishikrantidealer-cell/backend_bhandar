@@ -230,7 +230,7 @@ async function calculateOrderTotals(lineItemsInput, couponCodeInput, session = n
         const image = product.productImages.slice().sort((a, b) => a.displayOrder - b.displayOrder)[0];
         source.set(key, {
             product, variant, price, mrp, quantity, categoryName: selected.name,
-            image: image?.midObjectName || image?.originalObjectName || ""
+            image: image?.lowObjectName || image?.midObjectName || image?.originalObjectName || ""
         });
     }
     const entries = [...source.values()].sort((a, b) => `${a.product._id}:${a.variant._id}`.localeCompare(`${b.product._id}:${b.variant._id}`));
@@ -361,7 +361,6 @@ async function calculateOrderTotals(lineItemsInput, couponCodeInput, session = n
             productId: String(entry.product._id),
             categoryId: String(entry.product.categoryId),
             variantId: String(entry.variant._id),
-            productCode: String(entry.product._id),
             variantSku: entry.variant.sku,
             productSnapshot: {
                 title: entry.product.title,

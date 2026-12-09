@@ -6,6 +6,7 @@ const nodemailer = require("nodemailer");
 const { getAdminResetEmailConfig } = require("../config/runtimeConfig");
 const logger = require("../config/logger");
 const { getAirtelConfig, sendAirtelOtp } = require("../services/airtelIqSms");
+const { revokeCustomerFamily, revokeAllCustomerSessions } = require("../services/customerSessionService");
 const { randomBytes, createHash, createHmac, timingSafeEqual } = require("node:crypto");
 
 const ACCESS_TTL_SECONDS = 15 * 60;
@@ -90,18 +91,14 @@ async function createCustomerSession(customer, req, res, redisClient) {
     return { token, csrfToken };
 }
 
-async function revokeCustomerFamily(redisClient, familyId, customerId) {
-    // Delete refresh_family first so any concurrent refresh aborts before minting a new access token.
-    await redisClient.del(`refresh_family:${familyId}`);
-    const accessTokens = await redisClient.sMembers(`family_sessions:${familyId}`);
-    if (accessTokens?.length) {
-        for (const token of accessTokens) {
-            await redisClient.del(`session:${token}`);
-            if (customerId) await redisClient.sRem(`user_sessions:${customerId}`, token);
-        }
+function inactiveCustomerResponse(accountStatus) {
+    if (accountStatus === "BLOCKED") {
+        return { code: "ACCOUNT_BLOCKED", message: "Your account is blocked. Contact support to access." };
     }
-    await redisClient.del(`family_sessions:${familyId}`);
-    if (customerId) await redisClient.sRem(`customer_refresh_families:${customerId}`, familyId);
+    if (accountStatus === "SUSPENDED") {
+        return { code: "ACCOUNT_SUSPENDED", message: "Your account is permanently suspended. Contact support for assistance." };
+    }
+    return { code: "ACCOUNT_INACTIVE", message: "This account cannot sign in as a customer" };
 }
 
 function generatePhoneOtp(phone, timestamp = Date.now(), nonce = "") {
@@ -236,7 +233,8 @@ const verifyOtp = async (req, res, next) => {
         }
 
         if (!isActiveCustomer(customer)) {
-            return res.status(403).json({ success: false, code: "ACCOUNT_INACTIVE", message: "This account cannot sign in as a customer" });
+            const inactive = inactiveCustomerResponse(customer.accountStatus);
+            return res.status(403).json({ success: false, ...inactive });
         }
 
         customer.isPhoneVerified = true;
@@ -296,7 +294,7 @@ const refreshCustomerSession = async (req, res, next) => {
             if (!isActiveCustomer(customer)) {
                 await revokeCustomerFamily(redisClient, familyId, current.customerId);
                 clearCookie();
-                return res.status(401).json({ success: false, code: "ACCOUNT_INACTIVE", message: "Customer session is no longer active" });
+                return res.status(401).json({ success: false, ...inactiveCustomerResponse(customer?.accountStatus) });
             }
 
             const newRefreshToken = `${familyId}.${randomBytes(32).toString("base64url")}`;
@@ -571,33 +569,14 @@ const logout = async (req, res, next) => {
 const logoutAll = async (req, res, next) => {
     try {
         const customerId = req.user.id;
-        const redisClient = await getRedisClient();
-
-        if (redisClient.sMembers) {
-            const activeTokens = await redisClient.sMembers(`user_sessions:${customerId}`);
-            if (activeTokens && activeTokens.length > 0) {
-                for (const tok of activeTokens) {
-                    await redisClient.del(`session:${tok}`);
-                }
-            }
-            await redisClient.del(`user_sessions:${customerId}`);
-        } else {
-            const keys = await redisClient.keys("session:*");
-            for (const key of keys) {
-                const dataStr = await redisClient.get(key);
-                if (dataStr) {
-                    const data = JSON.parse(dataStr);
-                    if (data.customerId === customerId) {
-                        await redisClient.del(key);
-                    }
-                }
-            }
-        }
-        if (req.user.role === "customer" && redisClient.sMembers) {
-            const families = await redisClient.sMembers(`customer_refresh_families:${customerId}`);
-            for (const familyId of families || []) await revokeCustomerFamily(redisClient, familyId, customerId);
-            await redisClient.del(`customer_refresh_families:${customerId}`);
+        if (req.user.role === "customer") {
+            await revokeAllCustomerSessions(customerId);
             res.setHeader("Set-Cookie", refreshCookie("", 0));
+        } else {
+            const redisClient = await getRedisClient();
+            const tokens = await redisClient.sMembers(`user_sessions:${customerId}`);
+            if (tokens?.length) await redisClient.del(tokens.map((token) => `session:${token}`));
+            await redisClient.del(`user_sessions:${customerId}`);
         }
         res.json({ success: true, message: "Logged out from all devices successfully" });
     } catch (error) {
@@ -613,7 +592,11 @@ const customerPasswordLogin = async (req, res, next) => {
         const password = String(req.body.password || "");
         if (!email || !password) return res.status(400).json({ success: false, message: "Email and password are required" });
         const customer = await Customer.findOne({ email }).select("+passwordHash");
-        if (!isActiveCustomer(customer)) return res.status(401).json({ success: false, message: "Invalid customer credentials" });
+        if (!customer || customer.role !== "CUSTOMER") return res.status(401).json({ success: false, message: "Invalid customer credentials" });
+        if (!isActiveCustomer(customer)) {
+            const inactive = inactiveCustomerResponse(customer.accountStatus);
+            return res.status(403).json({ success: false, ...inactive });
+        }
         if (!customer.passwordHash || !(await bcrypt.compare(password, customer.passwordHash))) {
             return res.status(401).json({ success: false, message: "Invalid customer credentials" });
         }

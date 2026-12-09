@@ -7,8 +7,8 @@ const bcrypt = require("bcryptjs");
 
 test("Module 8: Offline cancellation, returns, KYC checklist, offline collections, manual refunds, and customer redaction", async (t) => {
     const run = randomUUID().replaceAll("-", "");
-    const database = `kb_verify_m8_${run}`;
-    const prefix = `${database}:`;
+    const { database, connectTestDatabase, releaseTestDatabase } = require("./test-database");
+    const prefix = `${database}:${run}:`;
     const trackedKeys = new Set();
 
     const envBackup = {
@@ -29,10 +29,7 @@ test("Module 8: Offline cancellation, returns, KYC checklist, offline collection
     process.env.RAZORPAY_KEY_SECRET = "rzp_test_m8secret_32bytes_padding!";
     process.env.RAZORPAY_WEBHOOK_SECRET = "rzp_whsec_m8_32bytes_padding_key!";
 
-    await mongoose.connect(process.env.MONGODB_URI || process.env.MONGO_URI, {
-        dbName: database,
-        serverSelectionTimeoutMS: 15000,
-    });
+    await connectTestDatabase();
     const redisConfig = require("../src/config/redis");
     const rawRedis = await redisConfig.getRedisClient();
     const originalGetRedisClient = redisConfig.getRedisClient;
@@ -147,10 +144,7 @@ test("Module 8: Offline cancellation, returns, KYC checklist, offline collection
             if (trackedKeys.size) await rawRedis.del([...trackedKeys]);
             await rawRedis.quit();
         }
-        if (mongoose.connection.readyState === 1 && mongoose.connection.name === database) {
-            await mongoose.connection.dropDatabase();
-        }
-        await mongoose.disconnect();
+        await releaseTestDatabase();
     });
 
     const http = async (method, path, body, token, headers = {}) => {

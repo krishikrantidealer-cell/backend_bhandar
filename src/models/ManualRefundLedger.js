@@ -54,6 +54,7 @@ const ManualRefundLedgerSchema = new mongoose.Schema({
 ManualRefundLedgerSchema.index({ orderId: 1, idempotencyKey: 1 }, { unique: true });
 ManualRefundLedgerSchema.index({ status: 1, createdAt: -1 });
 
-module.exports = mongoose.model("ManualRefundLedger", ManualRefundLedgerSchema, "manual_refund_ledgers");
+require("./operationalRecord")(ManualRefundLedgerSchema, "manual_refund_ledger", "payments");
+module.exports = mongoose.model("ManualRefundLedger", ManualRefundLedgerSchema);
 module.exports.LEDGER_STATUSES = LEDGER_STATUSES;
 module.exports.SOURCE_TYPES = SOURCE_TYPES;

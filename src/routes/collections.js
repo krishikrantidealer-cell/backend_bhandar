@@ -11,7 +11,8 @@ const {
     getAdminCollectionById,
     createCollection,
     updateCollection,
-    deleteCollection
+    deleteCollection,
+    setCollectionProducts
 } = require("../controllers/collectionController");
 
 const validateCollectionSlug = validateRequest({ params: { slug: { type: "string", required: true, nonEmpty: true, maxLength: 120 } } });
@@ -23,12 +24,16 @@ const validateAdminCollectionList = validateRequest({ query: {
     sort: { type: "string", enum: ["priority", "name_asc", "name_desc", "oldest"] }
 } });
 const validateCollectionWrite = validateRequest({ body: {
+    version: { type: "integer", min: 0 },
     name: { type: "string", required: true, nonEmpty: true, maxLength: 120 },
     slug: { type: "string", maxLength: 120 }, description: { type: "string", maxLength: 5000 },
-    priority: { type: "integer", min: 0 }, isActive: { type: "boolean" },
+    priority: { type: "integer", min: 0 }, isActive: { type: "boolean" }, showInCollections: { type: "boolean" },
     bannerTitle: { type: "string", maxLength: 160 }, bannerImage: { type: "string", maxLength: 2048 },
     stripBanner: { type: "string", maxLength: 2048 }, headingType: { type: "string", enum: ["strip_banner", "text", "both"] },
     subCollections: { type: "array", maxItems: 100 }
+} });
+const validateCollectionProducts = validateRequest({ body: {
+    productIds: { type: "array", required: true, maxItems: 3000 }
 } });
 
 // Public
@@ -40,6 +45,8 @@ router.get("/:slug", validateCollectionSlug, cachePublic("taxonomy", 45), getCol
 
 // Admin (Protected)
 router.post("/", authMiddleware, adminMiddleware, adminWriteRateLimiter, validateCollectionWrite, createCollection);
+router.put("/:id/products", authMiddleware, adminMiddleware, adminWriteRateLimiter,
+    validateAdminCollectionId, validateCollectionProducts, setCollectionProducts);
 router.put("/:id", authMiddleware, adminMiddleware, adminWriteRateLimiter, validateCollectionWrite, updateCollection);
 router.delete("/:id", authMiddleware, adminMiddleware, adminWriteRateLimiter, deleteCollection);
 

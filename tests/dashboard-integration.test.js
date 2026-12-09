@@ -10,26 +10,32 @@ const Order = require('../src/models/Order');
 const Customer = require('../src/models/Customer');
 const Category = require('../src/models/Category');
 const Coupon = require('../src/models/Coupon');
+const OfflineCase = require('../src/models/OfflineCase');
+const ManualRefundLedger = require('../src/models/ManualRefundLedger');
+const ShipmentOperation = require('../src/models/ShipmentOperation');
+const Banner = require('../src/models/Banner');
+const Blog = require('../src/models/Blog');
+const Review = require('../src/models/Review');
+const StorefrontRevision = require('../src/models/StorefrontRevision');
 
 test('real MongoDB aggregations: boundaries, totals, filters, pagination and empty periods', {timeout: 90000}, async t => {
-  const database = `kb_dashboard_verify_${crypto.randomBytes(16).toString('hex')}`;
-  await mongoose.connect(process.env.MONGODB_URI || process.env.MONGO_URI, {dbName: database, autoIndex: false, serverSelectionTimeoutMS: 15000});
+  const { database, connectTestDatabase, releaseTestDatabase } = require("./test-database");
+  await connectTestDatabase();
   assert.equal(mongoose.connection.name, database);
   t.after(async () => {
-    if (mongoose.connection.name === database && /^kb_dashboard_verify_[a-f0-9]{32}$/.test(database)) await mongoose.connection.dropDatabase();
-    await mongoose.disconnect();
+    await releaseTestDatabase();
   });
   const now = new Date('2026-11-30T10:00:00Z');
   const id = new mongoose.Types.ObjectId();
   const item = (status='CONFIRMED') => ({productId: String(id), productSnapshot: {title: 'Neem Oil'}, quantity: 2, lineTotal: 200, itemStatus: status, return: {status: status === 'RETURN_REQUESTED' ? 'REQUESTED' : 'NOT_REQUESTED'}});
-  const order = (number, createdAt, status='CONFIRMED', items=[item()]) => ({orderNumber: number, createdAt: new Date(createdAt), updatedAt: new Date(createdAt), overallStatus: status, customerSnapshot: {firstName: 'Asha', lastName: 'Patel', phoneNumber: '9876543210'}, financialSummary: {currentOrderTotal: 200, onlineAmountCaptured: 120, netOnlineAmountRetained: 100, refundedTotal: 20, codDue: 80}, payment: {status: 'captured', paymentType: 'PARTIAL'}, items});
+  const order = (number, createdAt, status='CONFIRMED', items=[item()]) => ({orderNumber: number, createdAt: new Date(createdAt), updatedAt: new Date(createdAt), overallStatus: status, customerSnapshot: {firstName: 'Asha', lastName: 'Patel', phoneNumber: '9876543210'}, financialSummary: {currentOrderTotal: 200, onlineAmountCaptured: 120, netOnlineAmountRetained: 100, refundedTotal: 20, codDue: 80}, payment: {status: 'captured', paymentType: 'PARTIAL', providerRefundObservedPaise: 2000}, items});
   await Promise.all([
     Product.collection.insertMany([
       {_id: id, title: 'Neem Oil', status: 'ACTIVE', isDeleted: false, variants: [{_id: new mongoose.Types.ObjectId(), label: '1L', sku: 'NO-1', isActive: true, stock: 0}, {_id: new mongoose.Types.ObjectId(), label: '2L', sku: 'NO-2', isActive: true, stock: 9}, {_id: new mongoose.Types.ObjectId(), sku: 'NO-3', isActive: true, stock: 10}, {_id: new mongoose.Types.ObjectId(), sku: 'NO-4', isActive: false, stock: 0}]},
       {title: 'Inactive', status: 'INACTIVE', isDeleted: false, variants: [{stock: 0, isActive: true}]},
     ]),
     Category.collection.insertMany([{isActive:true}, {isActive:false}]),
-    Customer.collection.insertMany([{role:'CUSTOMER', accountStatus:'ACTIVE', createdAt:new Date('2026-11-29T18:30:00Z')}, {role:'ADMIN', accountStatus:'ACTIVE', createdAt:now}, {role:'CUSTOMER',accountStatus:'DELETED',createdAt:now}]),
+    Customer.collection.insertMany([{role:'CUSTOMER', accountStatus:'ACTIVE', createdAt:new Date('2026-11-29T18:30:00Z')}, {role:'ADMIN', accountStatus:'ACTIVE', createdAt:now}]),
     Coupon.collection.insertMany([{status:'ACTIVE',startDate:new Date('2026-11-01'),endDate:null}, {status:'ACTIVE',startDate:new Date('2026-12-01')}, {status:'ACTIVE',startDate:new Date('2026-01-01'),endDate:new Date('2026-11-01')}]),
     Order.collection.insertMany([
       order('before', '2026-11-29T18:29:59Z'), order('boundary', '2026-11-29T18:30:00Z'),
@@ -40,17 +46,52 @@ test('real MongoDB aggregations: boundaries, totals, filters, pagination and emp
       ...Array.from({length: 8}, (_, i) => order(`page-${i}`, '2026-11-30T03:00:00Z')),
       order('after', '2026-11-30T18:30:00Z'),
     ]),
+    OfflineCase.collection.insertMany([{status: 'SUPPORT_CONTACTED'}, {status: 'CLOSED'}]),
+    ManualRefundLedger.collection.insertMany([
+      {status: 'APPROVED', netRefundPaise: 12000},
+      {status: 'BANK_TRANSFER_FAILED', netRefundPaise: 3000},
+      {status: 'BANK_TRANSFER_COMPLETED', netRefundPaise: 9000, transferCompletedAt: new Date('2026-11-30T05:00:00Z')},
+      {status: 'BANK_TRANSFER_COMPLETED', netRefundPaise: 5000, transferCompletedAt: new Date('2026-11-29T10:00:00Z')},
+    ]),
+    ShipmentOperation.collection.insertMany([
+      {bookingState: 'UNCERTAIN', pickupStatus: 'NOT_REQUESTED'},
+      {bookingState: 'BOOKED', pickupStatus: 'PICKUP_EXCEPTION'},
+      {bookingState: 'BOOKED', pickupStatus: 'PICKED_UP', trackingStatusCanonical: 'DELIVERY_EXCEPTION'},
+    ]),
+    Banner.collection.insertMany([{isActive: true}, {isActive: false}]),
+    Blog.collection.insertMany([{status: 'PUBLISHED'}, {status: 'DRAFT'}]),
+    Review.collection.insertMany([{status: 'PENDING', isDeleted: false}, {status: 'APPROVED', isDeleted: false}, {status: 'PENDING', isDeleted: true}]),
+    StorefrontRevision.collection.insertMany([{status: 'PUBLISHED'}, {status: 'DRAFT'}]),
   ]);
   const data = await buildDashboard({period:'today'}, now);
   assert.equal(data.summary.totalOrders, 11);
   assert.equal(data.summary.totalNetOnlineRevenue, 1100);
   assert.equal(data.payments.onlineCaptured, 1320);
-  assert.equal(data.payments.onlineRefunded, 220);
+  assert.equal(data.payments.onlineRefunded, 220); // provider-observed gateway refunds, not manual bank payouts
   assert.equal(data.payments.codDue, 800); // cancelled excluded; delivered liability remains recorded
   assert.equal(data.summary.totalProducts, 1);
+  assert.equal(data.summary.inactiveProducts, 1);
   assert.equal(data.summary.totalCustomers, 1);
+  assert.equal(data.summary.blockedCustomers, 0);
   assert.equal(data.summary.newCustomers, 1);
   assert.equal(data.summary.activeCoupons, 1);
+  assert.equal(data.summary.scheduledCoupons, 1);
+  assert.equal(data.summary.expiredCoupons, 1);
+  assert.equal(data.summary.openOfflineCaseCount, 1);
+  assert.equal(data.summary.pendingManualRefundCount, 2);
+  assert.equal(data.summary.completedManualRefundCount, 1);
+  assert.equal(data.payments.pendingManualRefunds, 150);
+  assert.equal(data.payments.completedManualRefunds, 90); // only completed transfers inside the selected period
+  assert.equal(data.summary.shipmentIssueCount, 3);
+  assert.equal(data.summary.activeBanners, 1);
+  assert.equal(data.summary.publishedBlogs, 1);
+  assert.equal(data.summary.draftBlogs, 1);
+  assert.equal(data.summary.pendingReviews, 1);
+  assert.equal(data.summary.hasPublishedStorefront, true);
+  assert.equal(data.summary.hasDraftStorefront, true);
+  assert.equal(data.payments.codCollected, 0);
+  assert.equal(data.readiness.mongodb, true);
+  assert.equal(typeof data.readiness.razorpayConfigured, 'boolean');
   assert.equal(data.summary.lowStockVariantCount, 2);
   assert.equal(data.summary.outOfStockVariantCount, 1);
   assert.equal(data.summary.attentionOrderCount, 14); // All dates, including a partially shipped order.

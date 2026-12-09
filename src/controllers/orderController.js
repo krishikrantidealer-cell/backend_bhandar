@@ -266,7 +266,7 @@ async function settleRazorpayPayment(orderId, payment, eventId) {
             order.setPaymentStatus("captured", { remainingAmount: order.payment.codDue, paidPercentage, remainingPercentage: Math.max(0, 100 - paidPercentage) });
             order.items = order.items.map(item => ({ ...item, itemStatus: "CONFIRMED" }));
             order.setOverallStatus("CONFIRMED", { note: "Verified payment captured" });
-            const cart = await Cart.findOne({ customerId: order.customerId }).session(session);
+            const cart = order.checkoutMode === "BUY_NOW" ? null : await Cart.findOne({ customerId: order.customerId }).session(session);
             if (cart) {
                 const quantities = new Map(order.items.map(item => [String(item.productId) + ":" + String(item.variantId), item.quantity]));
                 for (const item of cart.items) item.quantity = Math.max(0, item.quantity - (quantities.get(String(item.productId) + ":" + String(item.variantId)) || 0));
@@ -389,7 +389,8 @@ async function hydrateOrderImages(orders) {
         const productMap = new Map();
 
         for (const prod of products) {
-            let defaultImg = prod.productImages?.slice().sort((a, b) => a.displayOrder - b.displayOrder)[0]?.midObjectName || prod.productImages?.[0]?.originalObjectName || "";
+            const firstImage = prod.productImages?.slice().sort((a, b) => a.displayOrder - b.displayOrder)[0];
+            const defaultImg = firstImage?.lowObjectName || firstImage?.midObjectName || firstImage?.originalObjectName || "";
             productMap.set(prod._id.toString(), { defaultImg });
         }
 
@@ -646,7 +647,7 @@ async function initializeProviderOrder(reservation, res, replayed) {
         if (current.inventoryReservationStatus === "confirmed" && current.payment.status === "captured") return confirmedResponse(current);
         if (current.inventoryReservationStatus !== "reserved" || current.inventoryReservationExpiresAt <= new Date()) {
             await releaseRazorpayReservation(current._id);
-            throw orderError("This checkout is no longer awaiting payment; check its order status", 409);
+            throw orderError("This checkout is no longer awaiting payment; start a fresh checkout", 409, "RESERVATION_EXPIRED");
         }
         const amount = moneyPaise(current.payment.advanceAmountDue);
         const receipt = "kb_" + current._id;
@@ -693,7 +694,7 @@ async function initializeProviderOrder(reservation, res, replayed) {
         if (current.inventoryReservationStatus === "confirmed" && current.payment.status === "captured") return confirmedResponse(current);
         if (current.inventoryReservationStatus !== "reserved" || current.inventoryReservationExpiresAt <= new Date()) {
             await releaseRazorpayReservation(current._id);
-            throw orderError("This reservation has expired or is no longer active; use a new checkout key", 409);
+            throw orderError("This reservation has expired or is no longer active; start a fresh checkout", 409, "RESERVATION_EXPIRED");
         }
         return res.json({ success: true, keyId: config.keyId, order: provider,
             orderNumber: current.orderNumber, razorpayOrderId: provider.id, amount, currency: "INR",
@@ -736,7 +737,7 @@ const createRazorpayOrder = async (req, res, next) => {
                     if (!owner.calculateProfileComplete()) throw orderError("Complete your profile before checkout", 409);
                     const shippingAddress = await checkoutAddress(input.shippingAddress, owner);
                     const billingAddress = input.billingAddress ? await checkoutAddress(input.billingAddress, owner) : { ...shippingAddress };
-                    const cart = await Cart.findOne({ customerId }).session(session);
+                    const cart = input.checkoutMode === "BUY_NOW" ? null : await Cart.findOne({ customerId }).session(session);
                     if (input.items === undefined && cartIntent === undefined) cartIntent = {
                         items: (cart?.items || []).map(item => ({ productId: String(item.productId), variantId: String(item.variantId), quantity: item.quantity })),
                         couponCode: cart?.couponCode || "" };
@@ -750,6 +751,7 @@ const createRazorpayOrder = async (req, res, next) => {
                         couponCode,
                         paymentType,
                         advancePercentage: percentage,
+                        checkoutMode: input.checkoutMode,
                         session,
                     });
                     const calculated = await calculateOrderTotals(
@@ -775,7 +777,7 @@ const createRazorpayOrder = async (req, res, next) => {
                         itemOrderId: orderNumber + "-" + String(index + 1).padStart(3, "0") }));
                     const payment = buildPaymentSnapshot(calculated);
                     payment.provider = "RAZORPAY";
-                    const order = new Order({ orderNumber, customerId, idempotencyKey, customerSnapshot: customerSnapshotFrom(owner),
+                    const order = new Order({ orderNumber, customerId, idempotencyKey, checkoutMode: input.checkoutMode, customerSnapshot: customerSnapshotFrom(owner),
                         shippingAddress, billingAddress, items, coupon: calculated.couponSnapshot,
                         financialSummary: buildFinancialSummary(calculated, paymentType),
                         pricingPolicySnapshot: calculated.policySnapshot,
@@ -808,7 +810,7 @@ const createRazorpayOrder = async (req, res, next) => {
         if (!replayed) await invalidatePublic("products");
         return await initializeProviderOrder(reservation, res, replayed);
     } catch (error) {
-        if (error.code === "IDEMPOTENCY_KEY_REUSED" || String(error.code || "").startsWith("QUOTE_")) {
+        if (error.code === "IDEMPOTENCY_KEY_REUSED" || error.code === "RESERVATION_EXPIRED" || String(error.code || "").startsWith("QUOTE_")) {
             return res.status(error.statusCode || 409).json({ success: false, code: error.code, message: error.message });
         }
         return next(error);
@@ -848,7 +850,7 @@ async function finalizeRazorpayOrder(req, res, orderData) {
     return res.status(201).json({ success: true, data: visible, order: visible, orderNumber: order.orderNumber });
 }
 
-async function resolveAndConsumeQuote({ quoteId, customerId, lines, shippingAddress, couponCode, paymentType, advancePercentage, session }) {
+async function resolveAndConsumeQuote({ quoteId, customerId, lines, shippingAddress, couponCode, paymentType, advancePercentage, checkoutMode = "CART", session }) {
     if (!quoteId) return { deliveryChargesPaise: 0, codChargesPaise: 0, quote: null };
     const quote = await CheckoutQuote.findOne({ quoteId }).session(session);
     if (!quote || quote.customerId !== customerId) {
@@ -863,6 +865,9 @@ async function resolveAndConsumeQuote({ quoteId, customerId, lines, shippingAddr
     }
     if (quote.paymentType !== paymentType) {
         throw orderError("Checkout quote payment type does not match this order", 409, "QUOTE_MISMATCH");
+    }
+    if (String(quote.checkoutMode || "CART") !== checkoutMode) {
+        throw orderError("Checkout quote mode does not match this order", 409, "QUOTE_MISMATCH");
     }
     if (paymentType === "PARTIAL" && advancePercentage !== null && quote.advancePercentage !== advancePercentage) {
         throw orderError("Checkout quote advance percentage does not match this order", 409, "QUOTE_MISMATCH");
@@ -934,6 +939,8 @@ function checkoutRequest(req) {
         if (typeof suppliedKey !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(suppliedKey)) throw orderError("A UUID Idempotency-Key is required for checkout");
         const idempotencyKey = suppliedKey.toLowerCase();
         if (body.items !== undefined && !Array.isArray(body.items)) throw orderError("Provide one valid checkout item array");
+        const checkoutMode = String(body.checkoutMode || "CART").trim().toUpperCase();
+        if (!["CART", "BUY_NOW"].includes(checkoutMode)) throw orderError("Invalid checkout mode");
         if (body.couponCode !== undefined && typeof body.couponCode !== "string") throw orderError("Provide one valid coupon code");
         if (body.note !== undefined && (typeof body.note !== "string" || body.note.length > 500)) throw orderError("Order note must be a string of at most 500 characters");
         if (body.quoteId !== undefined && body.quoteId !== null && (typeof body.quoteId !== "string" || !body.quoteId.trim() || body.quoteId.trim().length > 64)) {
@@ -943,15 +950,23 @@ function checkoutRequest(req) {
         if (rawCoupon !== undefined && (typeof rawCoupon !== "string" || rawCoupon.length > 64)) throw orderError("Invalid coupon code");
         const input = { shippingAddress: body.shippingAddress, billingAddress: body.billingAddress,
             items: body.items,
+            checkoutMode,
             quoteId: body.quoteId ? body.quoteId.trim() : null,
             couponCode: rawCoupon === undefined ? undefined : rawCoupon.trim().toUpperCase(), note: (body.note || "").trim() };
         if (input.items !== undefined) normalizedCheckoutLines(input.items);
+        if (checkoutMode === "BUY_NOW" && (!Array.isArray(input.items) || normalizedCheckoutLines(input.items).length !== 1)) {
+            throw orderError("Buy Now checkout must contain exactly one product pack");
+        }
+        if (checkoutMode === "BUY_NOW" && !input.quoteId) {
+            throw orderError("Buy Now checkout requires a current price and delivery quote", 409, "QUOTE_REQUIRED");
+        }
     return { input, idempotencyKey };
 }
 
 async function assertCheckoutReplay(order, input, paymentType = "COD", advancePercentage = null) {
     const conflict = () => { const error = orderError("This idempotency key belongs to a different checkout", 409); error.code = "IDEMPOTENCY_KEY_REUSED"; throw error; };
     if (order.payment?.paymentType !== paymentType) conflict();
+    if (String(order.checkoutMode || "CART") !== input.checkoutMode) conflict();
     if (paymentType === "PARTIAL" && advancePercentage !== null && order.payment.advancePercentage !== advancePercentage) conflict();
     const customer = order.customerSnapshot;
     const shipping = await checkoutAddress(input.shippingAddress, customer);
@@ -990,7 +1005,7 @@ const createOrder = async (req, res, next) => {
                     if (!customer.calculateProfileComplete()) throw orderError("Complete your profile and delivery address before checkout", 409);
                     const shippingAddress = await checkoutAddress(input.shippingAddress, customer);
                     const billingAddress = input.billingAddress ? await checkoutAddress(input.billingAddress, customer) : { ...shippingAddress };
-                    const cart = await Cart.findOne({ customerId }).session(session);
+                    const cart = input.checkoutMode === "BUY_NOW" ? null : await Cart.findOne({ customerId }).session(session);
                     // A transaction retry must not expand the purchase to
                     // include items added after this checkout started.
                     if (input.items === undefined && cartIntent === undefined) {
@@ -1007,6 +1022,7 @@ const createOrder = async (req, res, next) => {
                         couponCode,
                         paymentType: "COD",
                         advancePercentage: 0,
+                        checkoutMode: input.checkoutMode,
                         session,
                     });
                     const calculated = await calculateOrderTotals(
@@ -1029,7 +1045,7 @@ const createOrder = async (req, res, next) => {
                     const orderNumber = await allocateOrderNumber(now, session);
                     const items = calculated.verifiedItems.map((item, index) => ({ ...item,
                         itemOrderId: `${orderNumber}-${String(index + 1).padStart(3, "0")}`, itemStatus: "CONFIRMED" }));
-                    const created = new Order({ orderNumber, customerId, idempotencyKey,
+                    const created = new Order({ orderNumber, customerId, idempotencyKey, checkoutMode: input.checkoutMode,
                         customerSnapshot: customerSnapshotFrom(customer), shippingAddress, billingAddress, items,
                         coupon: calculated.couponSnapshot,
                         financialSummary: buildFinancialSummary(calculated, "COD"),

@@ -7,8 +7,8 @@ const bcrypt = require("bcryptjs");
 
 test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurrency, and paise rounding", async (t) => {
     const run = randomUUID().replaceAll("-", "");
-    const database = `kb_verify_m5_${run}`;
-    const prefix = `${database}:`;
+    const { database, connectTestDatabase, releaseTestDatabase } = require("./test-database");
+    const prefix = `${database}:${run}:`;
     const trackedKeys = new Set();
 
     const envBackup = {
@@ -23,7 +23,7 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
     process.env.JWT_ACCESS_SECRET = randomBytes(32).toString("hex");
     process.env.REDIS_KEY_HMAC_SECRET = randomBytes(32).toString("hex");
 
-    await mongoose.connect(process.env.MONGODB_URI || process.env.MONGO_URI, { dbName: database, serverSelectionTimeoutMS: 15000 });
+    await connectTestDatabase();
     const redisConfig = require("../src/config/redis");
     const rawRedis = await redisConfig.getRedisClient();
     const originalGetRedisClient = redisConfig.getRedisClient;
@@ -103,10 +103,7 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
             if (trackedKeys.size) await rawRedis.del([...trackedKeys]);
             await rawRedis.quit();
         }
-        if (mongoose.connection.readyState === 1 && mongoose.connection.name === database) {
-            await mongoose.connection.dropDatabase();
-        }
-        await mongoose.disconnect();
+        await releaseTestDatabase();
     });
 
     async function http(method, path, body, token, headers = {}) {
@@ -182,6 +179,13 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
         slug: `seeds-${run}`,
         subCategories: [],
     });
+    // Fixture URLs exercise catalog and order responses without touching GCS.
+    const gallery = label => ({
+        originalObjectName: `https://example.invalid/${label}-original.webp`,
+        midObjectName: `https://example.invalid/${label}-mid.webp`,
+        lowObjectName: `https://example.invalid/${label}-low.webp`,
+    });
+    const initialImage = gallery("initial");
     const product = await Product.create({
         title: "Hybrid Cotton Seed",
         slug: `hybrid-cotton-${run}`,
@@ -189,6 +193,7 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
         hsnCode: "1209",
         status: "ACTIVE",
         isDeleted: false,
+        productImages: [initialImage],
         variants: [
             {
                 sku: `SKU-A-${run.slice(0, 6)}`,
@@ -396,6 +401,25 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
     assert.equal(orderRes.data.order.financialSummary.codCharges, 25);
     assert.equal(orderRes.data.order.financialSummary.originalOrderTotal, 835);
     assert.equal(orderRes.data.order.financialSummary.codDue, 835);
+    const createdOrderId = orderRes.data.order._id || orderRes.data.order.id || orderRes.data.order.orderNumber;
+    const readPlacedOrder = () => http("GET", `/api/orders/${createdOrderId}`, undefined, custA.token);
+    const firstOrderDetail = await readPlacedOrder();
+    assert.equal(firstOrderDetail.res.status, 200);
+    assert.equal(firstOrderDetail.data.data.items[0].productSnapshot.imageObjectName, initialImage.lowObjectName);
+
+    const replacement = gallery("replacement");
+    const changedImage = await http("PUT", `/api/products/${product._id}`, {
+        productImages: [{ _id: String(product.productImages[0]._id), ...replacement }],
+    }, adminToken);
+    assert.equal(changedImage.res.status, 200);
+    const publicProduct = await http("GET", `/api/products/${product.slug}`);
+    assert.equal(publicProduct.res.status, 200);
+    for (const [field, url] of Object.entries(replacement)) {
+        assert.equal(publicProduct.data.product.productImages[0][field], url);
+    }
+    const historical = await readPlacedOrder();
+    assert.equal(historical.res.status, 200);
+    assert.equal(historical.data.data.items[0].productSnapshot.imageObjectName, initialImage.lowObjectName);
 
     const replayOrder = await http("POST", "/api/orders", {
         paymentType: "COD",

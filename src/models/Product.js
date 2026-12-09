@@ -84,7 +84,7 @@ const ProductSchema = new mongoose.Schema(
         title: { type: String, required: true, trim: true },
         description: { type: String, default: "" },
         brandName: { type: String, default: "", trim: true },
-        technicalName: { type: String, default: "", trim: true },
+        technicalName: { type: String, default: "", trim: true, maxlength: 200 },
         tags: [{ type: String, trim: true, maxlength: 256 }],
         status: { type: String, enum: ["ACTIVE", "INACTIVE", "DRAFT"], default: "DRAFT" },
         categoryId: { type: mongoose.Schema.Types.ObjectId, ref: "Category", required: true },

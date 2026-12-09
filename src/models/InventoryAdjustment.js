@@ -6,7 +6,6 @@ const InventoryAdjustmentSchema = new mongoose.Schema({
     _id: { type: String, required: true, immutable: true, match: /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i },
     productId: { type: mongoose.Schema.Types.ObjectId, required: true, index: true, immutable: true },
     variantId: { type: mongoose.Schema.Types.ObjectId, required: true, immutable: true },
-    productCode: { type: String, required: true, immutable: true },
     productTitle: { type: String, required: true, immutable: true },
     variantSku: { type: String, required: true, immutable: true },
     variantLabel: { type: String, required: true, immutable: true },
@@ -16,7 +15,7 @@ const InventoryAdjustmentSchema = new mongoose.Schema({
     reason: { type: String, required: true, trim: true, maxlength: 300, immutable: true },
     source: { type: String, enum: ["ADMIN", "MIGRATION"], default: "ADMIN", required: true, immutable: true },
     adminId: { type: String, default: null, index: true, immutable: true },
-}, { timestamps: true, versionKey: false, strict: "throw", collection: "inventory_adjustments" });
+}, { timestamps: true, versionKey: false, strict: "throw" });
 
 InventoryAdjustmentSchema.index({ productId: 1, variantId: 1, createdAt: -1 }, { name: "product_variant_inventory_history" });
 InventoryAdjustmentSchema.pre("validate", function () {
@@ -33,4 +32,5 @@ for (const operation of ["updateOne", "updateMany", "findOneAndUpdate", "replace
     });
 }
 
+require("./operationalRecord")(InventoryAdjustmentSchema, "inventory_adjustment", "counters");
 module.exports = mongoose.model("InventoryAdjustment", InventoryAdjustmentSchema);

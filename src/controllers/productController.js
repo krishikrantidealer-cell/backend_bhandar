@@ -79,6 +79,7 @@ function productWritePayload(body) {
         if (Object.hasOwn(body, key)) throw fail(`${key} is managed by the server`);
     }
     if (body.title !== undefined && (typeof body.title !== "string" || !body.title.trim())) throw fail("Invalid title");
+    if (body.technicalName !== undefined && (typeof body.technicalName !== "string" || body.technicalName.trim().length > 200)) throw fail("technicalName must be a string of at most 200 characters");
     if (body.variants !== undefined && (!Array.isArray(body.variants) || !body.variants.length
         || body.variants.length > 50 || body.variants.some(variant => !isRecord(variant)))) {
         throw fail("A product must contain between 1 and 50 valid variants");
@@ -88,6 +89,12 @@ function productWritePayload(body) {
 
 async function withGalleryLinks(product) {
     return catalogImageDelivery().withGallery(product);
+}
+
+function withAdminProductVersion(product) {
+    const version = Number.isSafeInteger(product?.version) && product.version >= 0
+        ? product.version : 0;
+    return { ...product, version };
 }
 
 function normalizeGallery(images, existing = []) {
@@ -194,6 +201,19 @@ async function validateReferences(product, session) {
 async function saveProductWithReferences(product) {
     return withTaxonomyWrite(async session => {
         await validateReferences(product, session);
+        if (product.isModified("assignedCollections")) {
+            const previous = product.isNew ? null : await Product.findById(product._id)
+                .select("assignedCollections").session(session).lean();
+            const before = new Set((previous?.assignedCollections ?? []).map(String));
+            const after = new Set(product.assignedCollections.map(String));
+            const changed = [...before].filter(id => !after.has(id))
+                .concat([...after].filter(id => !before.has(id)));
+            if (changed.length && await Collection.exists({
+                _id: { $in: changed }, homepageKey: { $type: "string" },
+            }).session(session)) {
+                throw fail("Change homepage section membership from Homepage Sections.", 409);
+            }
+        }
         return product.save({ session });
     });
 }
@@ -382,7 +402,8 @@ async function getAdminProducts(req, res, next) {
                 .skip((page - 1) * limit).limit(limit).lean(),
             Product.countDocuments(filter)
         ]);
-        const withImages = await Promise.all(products.map(withGalleryLinks));
+        const withImages = await Promise.all(products.map(product =>
+            withGalleryLinks(withAdminProductVersion(product))));
         return res.json({ success: true, total, page, limit, pages: Math.ceil(total / limit), products: withImages, data: withImages });
     } catch (error) { return next(error); }
 }
@@ -393,7 +414,7 @@ async function getAdminProductById(req, res, next) {
         if (!mongoose.Types.ObjectId.isValid(req.params.id)) throw fail("Product id is invalid");
         const product = await Product.findById(req.params.id).lean();
         if (!product) throw fail("Product not found", 404);
-        const withImages = await withGalleryLinks(product);
+        const withImages = await withGalleryLinks(withAdminProductVersion(product));
         return res.json({ success: true, product: withImages, data: withImages });
     } catch (error) { return next(error); }
 }
@@ -469,7 +490,6 @@ async function adjustInventory(req, res, next) {
                 _id: adjustmentId,
                 productId: product._id,
                 variantId: variant._id,
-                productCode: String(product._id),
                 productTitle: product.title,
                 variantSku: variant.sku,
                 variantLabel: variant.label,
@@ -526,9 +546,23 @@ async function createProduct(req, res, next) {
 }
 async function updateProduct(req, res, next) {
     try {
-        const payload = productWritePayload(req.body);
+        const rawBody = req.body;
+        let expectedVersion;
+        let sanitizedBody = rawBody;
+        if (isRecord(rawBody) && Object.hasOwn(rawBody, "version")) {
+            if (!Number.isSafeInteger(rawBody.version) || rawBody.version < 0) {
+                throw fail("Invalid product version");
+            }
+            expectedVersion = rawBody.version;
+            const { version: _ignoredVersion, ...rest } = rawBody;
+            sanitizedBody = rest;
+        }
+        const payload = productWritePayload(sanitizedBody);
         const product = await Product.findOne({ ...identifier(req.params.id), isDeleted: false });
         if (!product) throw fail("Product not found", 404);
+        if (expectedVersion !== undefined && (product.version ?? 0) !== expectedVersion) {
+            throw fail("Product was modified by another session. Reload and try again.", 409);
+        }
         const previousVariants = new Map(product.variants.map(variant => [String(variant._id), variant]));
         if (payload.variants !== undefined) {
             const usedSkus = new Set(product.variants.map(variant => variant.sku));
@@ -583,9 +617,28 @@ async function deleteProduct(req, res, next) {
         res.json({ success: true, message: "Product deleted successfully" });
     } catch (error) { next(error); }
 }
+async function restoreProduct(req, res, next) {
+    try {
+        const product = await Product.findOne({ ...identifier(req.params.id), isDeleted: true });
+        if (!product) throw fail("Deleted product not found", 404);
+        const hasActiveDefault = product.variants.some(v => v.isActive && v.isDefault);
+        product.isDeleted = false;
+        product.deletedAt = null;
+        product.isFeatured = false;
+        product.status = hasActiveDefault ? "INACTIVE" : "DRAFT";
+        // Legacy/raw records can contain active variants without a valid default.
+        // Keep restoration non-purchasable and satisfy the model invariant; Admin
+        // can explicitly reactivate/configure variants after reviewing the product.
+        if (!hasActiveDefault) {
+            for (const variant of product.variants) variant.isActive = false;
+        }
+        await product.save();
+        return res.json({ success: true, product, data: product });
+    } catch (error) { next(error); }
+}
 module.exports = {
     getAllProducts, getProductsByCategory: getAllProducts, getProductByHandle, createProduct,
-    updateProduct, deleteProduct, getAdminProducts, getAdminProductById, setProductFeatured,
+    updateProduct, deleteProduct, restoreProduct, getAdminProducts, getAdminProductById, setProductFeatured,
     getInventoryAdjustments, adjustInventory, ADMIN_PRODUCT_LIMIT_MAX, ADMIN_STOCK_ADJUSTMENT_MAX,
     adminProductFilter, adminProductSort,
     getFeaturedLayout, saveFeaturedLayout,

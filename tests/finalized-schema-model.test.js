@@ -16,7 +16,7 @@ test("order sequence dates roll over at midnight in India", () => {
 function canonicalOrder(overrides = {}) {
     const now = new Date("2026-11-20T10:00:00.000Z");
     const address = { firstName: "Ramesh", lastName: "Kumar", phoneNumber: "+919876543210", addressLine1: "House 24", addressLine2: "", villageArea: "Karnal", city: "Karnal", state: "Haryana", country: "IN", pincode: "132001" };
-    const item = { itemOrderId: "ORD-TEST-001", productId: "product-1", categoryId: "category-1", variantId: "variant-1", productCode: "P000001", variantSku: "P000001-V01",
+    const item = { itemOrderId: "ORD-TEST-001", productId: "product-1", categoryId: "category-1", variantId: "variant-1", variantSku: "P000001-V01",
         productSnapshot: { title: "Neem Organic Fertilizer", variantLabel: "1 litre", hsnCode: "30029030", taxRatePercentage: 5, imageObjectName: "Products/P000001/images/mid/image.jpg", categoryName: "Fertilizers" },
         variantSnapshot: { label: "1 litre", unit: "ml", packSize: 250, packSizeUnit: "ml", packQuantity: 4 }, quantity: 1,
         listPrice: 599, discountAmount: 100, discountPercentage: 16.69, unitPrice: 499, taxAmount: 23.76, lineTotal: 499,
@@ -58,6 +58,8 @@ test("order accepts only the final canonical representation", async () => {
     assert.equal(order.orderNumber, "ORD-TEST");
     assert.equal(order.schemaVersion, 3);
     assert.equal(order.items.length, 1);
+    assert.equal(order.items[0].variantSku, "P000001-V01");
+    assert.equal(Object.hasOwn(order.items[0].toObject(), "productCode"), false);
     assert.equal(order.financialSummary.currentOrderTotal, 499);
     assert.equal(order.payment.status, "created");
     assert.equal(Object.hasOwn(order.toObject(), "lineItems"), false);
@@ -160,4 +162,17 @@ test("unavailable dependencies return 503 with sanitized errors", () => {
     assert.equal(status, 503);
     assert.equal(body.message, "Service temporarily unavailable");
     assert.equal(JSON.stringify(body).includes("private connection"), false);
+});
+
+test("client-safe domain errors preserve stable conflict codes", () => {
+    const handler = require("../src/middleware/errorHandler");
+    let status, body;
+    handler(Object.assign(new Error("duplicate taxonomy slug"), { status: 409, code: "SLUG_CONFLICT" }),
+        { headers: {}, method: "POST", requestId: "verification" },
+        { status(value) { status = value; return this; }, json(value) { body = value; } },
+        () => {});
+    assert.equal(status, 409);
+    assert.equal(body.code, "SLUG_CONFLICT");
+    assert.equal(body.message, "Request conflicts with the current resource state");
+    assert.equal(JSON.stringify(body).includes("duplicate taxonomy slug"), false);
 });

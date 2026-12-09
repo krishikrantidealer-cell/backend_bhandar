@@ -7,8 +7,8 @@ const bcrypt = require("bcryptjs");
 
 test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-cart rules, and ledger parity", async (t) => {
     const run = randomUUID().replaceAll("-", "");
-    const database = `kb_verify_m72_${run}`;
-    const prefix = `${database}:`;
+    const { database, connectTestDatabase, releaseTestDatabase } = require("./test-database");
+    const prefix = `${database}:${run}:`;
     const trackedKeys = new Set();
 
     const envBackup = {
@@ -27,7 +27,7 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
     process.env.RAZORPAY_KEY_ID = "rzp_test_m72key";
     process.env.RAZORPAY_KEY_SECRET = "rzp_test_m72secret_32bytes_padding!";
 
-    await mongoose.connect(process.env.MONGODB_URI || process.env.MONGO_URI, { dbName: database, serverSelectionTimeoutMS: 15000 });
+    await connectTestDatabase();
     const redisConfig = require("../src/config/redis");
     const rawRedis = await redisConfig.getRedisClient();
     const originalGetRedisClient = redisConfig.getRedisClient;
@@ -142,10 +142,7 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
             if (trackedKeys.size) await rawRedis.del([...trackedKeys]);
             await rawRedis.quit();
         }
-        if (mongoose.connection.readyState === 1 && mongoose.connection.name === database) {
-            await mongoose.connection.dropDatabase();
-        }
-        await mongoose.disconnect();
+        await releaseTestDatabase();
     });
 
     async function http(method, path, body, token, headers = {}) {

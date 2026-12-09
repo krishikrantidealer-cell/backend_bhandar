@@ -40,8 +40,16 @@ async function authenticate(req) {
         }
     } else {
         const customer = identity;
-        if (!customer || customer.role !== "CUSTOMER" || customer.accountStatus !== "ACTIVE") {
+        if (!customer || customer.role !== "CUSTOMER") {
             throw Object.assign(new Error("Customer account is not active"), { status: 403 });
+        }
+        if (customer.accountStatus !== "ACTIVE") {
+            const statusMessages = {
+                BLOCKED: ["ACCOUNT_BLOCKED", "Your account is blocked. Contact support to access."],
+                SUSPENDED: ["ACCOUNT_SUSPENDED", "Your account is permanently suspended. Contact support for assistance."],
+            };
+            const [code, message] = statusMessages[customer.accountStatus] || ["ACCOUNT_INACTIVE", "Customer account is not active"];
+            throw Object.assign(new Error(message), { status: 403, code });
         }
     }
     req.user = {
@@ -61,10 +69,10 @@ const authMiddleware = async (req, res, next) => {
         return res.status(status).json({
             success: false,
             code: status === 503 ? "SERVICE_UNAVAILABLE"
-                : status === 403 ? "ACCOUNT_INACTIVE" : "SESSION_INVALID",
+                : error.code || (status === 403 ? "ACCOUNT_INACTIVE" : "SESSION_INVALID"),
             message: status === 503
                 ? "Authentication service is temporarily unavailable"
-                : status === 403 ? "Customer account is not active" : "Invalid, expired or revoked session"
+                : status === 403 ? error.message || "Customer account is not active" : "Invalid, expired or revoked session"
         });
     }
 };

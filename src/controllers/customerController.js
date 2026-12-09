@@ -1,4 +1,14 @@
 const Customer = require("../models/Customer");
+const CustomerStatusAudit = require("../models/CustomerStatusAudit");
+const mongoose = require("mongoose");
+const Cart = require("../models/Cart");
+const Wishlist = require("../models/Wishlist");
+const CheckoutQuote = require("../models/CheckoutQuote");
+const Review = require("../models/Review");
+const ReviewMediaAsset = require("../models/ReviewMediaAsset");
+const Product = require("../models/Product");
+const { queueReviewMediaForCleanup } = require("../services/reviewMediaLifecycle");
+const customerSessionService = require("../services/customerSessionService");
 const { MAX_SAVED_ADDRESSES } = Customer;
 const Order = require("../models/Order");
 const { isValidObjectId } = require("mongoose");
@@ -91,7 +101,6 @@ const getAllCustomers = async (req, res, next) => {
             activeCount,
             blockedCount,
             suspendedCount,
-            deletedCount,
             verifiedPhoneCount,
         ] = await Promise.all([
             readPage(
@@ -104,7 +113,6 @@ const getAllCustomers = async (req, res, next) => {
             Customer.countDocuments({ ...baseFilter, accountStatus: "ACTIVE" }),
             Customer.countDocuments({ ...baseFilter, accountStatus: "BLOCKED" }),
             Customer.countDocuments({ ...baseFilter, accountStatus: "SUSPENDED" }),
-            Customer.countDocuments({ ...baseFilter, accountStatus: "DELETED" }),
             Customer.countDocuments({ ...baseFilter, isPhoneVerified: true }),
         ]);
         const rows = result.data.map(summarizeCustomerRow);
@@ -117,7 +125,6 @@ const getAllCustomers = async (req, res, next) => {
                 activeCount,
                 blockedCount,
                 suspendedCount,
-                deletedCount,
                 verifiedPhoneCount,
             },
         });
@@ -233,14 +240,119 @@ const deleteCustomerAddress = async (req, res, next) => { try { const customer =
 
 const updateCustomerStatus = async (req, res, next) => {
     try {
-        const customer = await findShopper(req.params.id).select("+note");
+        const nextStatus = String(req.body.accountStatus || "").trim().toUpperCase();
+        const actorId = String(req.user.id);
+        const existing = await findShopper(req.params.id).select("accountStatus").lean();
+        if (!existing) return res.status(404).json({ success: false, message: "Customer not found" });
+        if (existing.accountStatus === "SUSPENDED" && nextStatus !== "SUSPENDED") {
+            return res.status(409).json({
+                success: false,
+                code: "CUSTOMER_PERMANENTLY_SUSPENDED",
+                message: "A permanently suspended account cannot be reactivated or changed. Permanently delete it if required.",
+            });
+        }
+        // Revoke before reactivation so an incomplete cleanup from a previous
+        // block cannot make a stale device session active again.
+        if (nextStatus === "ACTIVE" && existing.accountStatus !== "ACTIVE") {
+            await customerSessionService.revokeAllCustomerSessions(existing._id);
+        }
+        const customer = await mongoose.connection.transaction(async (session) => {
+            const current = await findShopper(req.params.id).select("+note").session(session);
+            if (!current) return null;
+            if (current.accountStatus === "SUSPENDED" && nextStatus !== "SUSPENDED") {
+                throw Object.assign(new Error("A permanently suspended account cannot be reactivated or changed"), {
+                    status: 409, code: "CUSTOMER_PERMANENTLY_SUSPENDED",
+                });
+            }
+            const previousStatus = current.accountStatus;
+            current.accountStatus = nextStatus;
+            profileComplete(current);
+            await current.save({ session });
+            if (previousStatus !== nextStatus) {
+                await CustomerStatusAudit.create([{
+                    customerId: String(current._id),
+                    previousStatus,
+                    newStatus: nextStatus,
+                    actorId,
+                    actorRole: "ADMIN",
+                }], { session });
+            }
+            return current;
+        });
         if (!customer) return res.status(404).json({ success: false, message: "Customer not found" });
-        customer.accountStatus = String(req.body.accountStatus || "").trim().toUpperCase();
-        profileComplete(customer);
-        await customer.save();
+        if (nextStatus !== "ACTIVE") await customerSessionService.revokeAllCustomerSessions(customer._id);
         const data = publicCustomer(customer);
         data.note = customer.note || "";
         return res.json({ success: true, message: "Customer status updated", data, customer: data });
+    } catch (error) {
+        return next(error);
+    }
+};
+
+const permanentlyDeleteCustomer = async (req, res, next) => {
+    try {
+        if (req.body.confirmation !== "DELETE") {
+            return res.status(400).json({
+                success: false,
+                code: "DELETE_CONFIRMATION_REQUIRED",
+                message: "Send confirmation: DELETE to permanently delete this suspended customer account.",
+            });
+        }
+        const existing = await findShopper(req.params.id).select("accountStatus").lean();
+        if (!existing) return res.status(404).json({ success: false, message: "Customer not found" });
+        if (existing.accountStatus !== "SUSPENDED") {
+            return res.status(409).json({
+                success: false,
+                code: "CUSTOMER_MUST_BE_SUSPENDED",
+                message: "Only permanently suspended customer accounts can be deleted.",
+            });
+        }
+
+        const customerId = String(existing._id);
+        await customerSessionService.revokeAllCustomerSessions(customerId);
+        await mongoose.connection.transaction(async (session) => {
+            const customer = await findShopper(req.params.id).session(session);
+            if (!customer) return;
+            if (customer.accountStatus !== "SUSPENDED") {
+                throw Object.assign(new Error("Only permanently suspended customer accounts can be deleted"), {
+                    status: 409, code: "CUSTOMER_MUST_BE_SUSPENDED",
+                });
+            }
+
+            const reviewCustomerIds = customer._id instanceof mongoose.Types.ObjectId ? [customer._id] : [];
+            const reviewFilter = { customerId: { $in: reviewCustomerIds } };
+            const reviews = await Review.find(reviewFilter).session(session).select("_id productId").lean();
+            for (const review of reviews) await queueReviewMediaForCleanup(review._id, session);
+            await Review.deleteMany(reviewFilter, { session });
+            for (const productId of new Set(reviews.map((review) => String(review.productId)))) {
+                await Product.refreshRatingSummary(productId, session);
+            }
+
+            // The existing cleanup worker removes staged, interrupted, and
+            // attached review objects from GCS with retryable durable jobs.
+            await ReviewMediaAsset.updateMany({ customerId, status: { $ne: "CLEANED" } }, {
+                $set: { status: "CLEANUP_PENDING", nextAttemptAt: new Date(), leaseUntil: null },
+            }, { session });
+            await Promise.all([
+                Cart.deleteOne({ customerId }, { session }),
+                Wishlist.deleteOne({ customerId }, { session }),
+                CheckoutQuote.deleteMany({ customerId }, { session }),
+            ]);
+            const deleted = await Customer.deleteOne({ _id: customer._id, role: "CUSTOMER", accountStatus: "SUSPENDED" }, { session });
+            if (deleted.deletedCount !== 1) {
+                throw Object.assign(new Error("Customer changed during deletion; reload and retry"), {
+                    status: 409, code: "CUSTOMER_DELETE_CONFLICT",
+                });
+            }
+            await CustomerStatusAudit.create([{
+                customerId,
+                previousStatus: "SUSPENDED",
+                newStatus: "DELETED",
+                actorId: String(req.user.id),
+                actorRole: "ADMIN",
+            }], { session });
+        });
+        return res.status(204).end();
     } catch (error) {
         return next(error);
     }
@@ -260,4 +372,4 @@ const updateCustomerNote = async (req, res, next) => {
     }
 };
 
-module.exports = { getAllCustomers, getCustomerOrderHistory, getCurrentCustomer, getCustomerById, updateCustomer, updateCustomerStatus, updateCustomerNote, addCustomerAddress, updateCustomerAddress, deleteCustomerAddress };
+module.exports = { getAllCustomers, getCustomerOrderHistory, getCurrentCustomer, getCustomerById, updateCustomer, updateCustomerStatus, permanentlyDeleteCustomer, updateCustomerNote, addCustomerAddress, updateCustomerAddress, deleteCustomerAddress };

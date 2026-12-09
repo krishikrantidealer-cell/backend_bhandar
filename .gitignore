@@ -31,6 +31,10 @@ scripts/data/collections-backup-*.json
 
 # Local development, migration, import & verification scripts
 scripts/
+!scripts/
+scripts/*
+!scripts/migrate-customer-directory-indexes.js
+!scripts/migrate-legacy-suspended-customers.js
 
 
 

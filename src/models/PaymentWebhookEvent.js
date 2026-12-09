@@ -13,4 +13,5 @@ const PaymentWebhookEventSchema = new mongoose.Schema({
 
 PaymentWebhookEventSchema.index({ provider: 1, eventId: 1 }, { unique: true });
 
-module.exports = mongoose.model("PaymentWebhookEvent", PaymentWebhookEventSchema, "payment_webhook_events");
+require("./operationalRecord")(PaymentWebhookEventSchema, "payment_webhook_event", "payments");
+module.exports = mongoose.model("PaymentWebhookEvent", PaymentWebhookEventSchema);

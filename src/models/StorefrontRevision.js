@@ -118,7 +118,7 @@ const schema = new mongoose.Schema({
     sections: { type: [section], validate: entries => entries.length <= 30 && entries.every(Boolean) && new Set(entries.map(entry => entry.key)).size === entries.length },
     pages: { type: [page], validate: entries => entries.length <= 20 && entries.every(Boolean) && new Set(entries.map(entry => entry.slug)).size === entries.length },
     supportAndPolicies: { type: supportAndPolicies, default: undefined },
-}, { timestamps: true, strict: "throw", optimisticConcurrency: true, versionKey: "version", collection: "storefront_revisions" });
+}, { timestamps: true, strict: "throw", optimisticConcurrency: true, versionKey: "version" });
 
 schema.index({ status: 1, publishedAt: -1, _id: -1 });
 schema.pre("validate", function () {
@@ -134,4 +134,5 @@ schema.statics.findCurrent = function (now = new Date()) {
     }).sort({ publishedAt: -1, _id: -1 });
 };
 
+require("./operationalRecord")(schema, "storefront_revision");
 module.exports = mongoose.model("StorefrontRevision", schema);

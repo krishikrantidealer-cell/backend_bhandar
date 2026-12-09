@@ -10,6 +10,7 @@ const {
     hashAddress,
     checkoutAddress,
     calculateOrderTotals,
+    resolveMinimumPartialPercentage,
 } = require("../services/checkoutCalculator");
 
 const QUOTE_TTL_MS = 15 * 60 * 1000;
@@ -29,8 +30,18 @@ const createCheckoutQuote = async (req, res, next) => {
         }
 
         const body = req.body || {};
-        const paymentType = String(body.paymentType || "COD").trim().toUpperCase();
-        if (!["COD", "PREPAID", "PARTIAL"].includes(paymentType)) {
+        const checkoutMode = String(body.checkoutMode || "CART").trim().toUpperCase();
+        if (!["CART", "BUY_NOW"].includes(checkoutMode)) {
+            throw orderError("Invalid checkout mode", 400);
+        }
+        // Existing cart quote callers historically quote COD unless they pick
+        // another method. BUY_NOW omits paymentType only for its first request
+        // so the server can return the eligible methods before the customer
+        // chooses one.
+        const requestedPaymentType = body.paymentType === undefined || body.paymentType === null
+            ? (checkoutMode === "BUY_NOW" ? null : "COD")
+            : String(body.paymentType).trim().toUpperCase();
+        if (requestedPaymentType !== null && !["COD", "PREPAID", "PARTIAL"].includes(requestedPaymentType)) {
             throw orderError("Choose COD, PREPAID or PARTIAL payment", 400);
         }
         const rawPercentage = body.advancePercentage;
@@ -41,7 +52,13 @@ const createCheckoutQuote = async (req, res, next) => {
             throw orderError("Invalid advance percentage", 400);
         }
         const percentage = rawPercentage == null ? null : Number(rawPercentage);
-        if (paymentType === "PREPAID" && percentage !== null && percentage !== 100) {
+        if (requestedPaymentType === null && percentage !== null) {
+            throw orderError("Advance percentage requires a selected payment type", 400);
+        }
+        if (requestedPaymentType === "COD" && percentage !== null) {
+            throw orderError("COD does not accept an advance percentage", 400);
+        }
+        if (requestedPaymentType === "PREPAID" && percentage !== null && percentage !== 100) {
             throw orderError("PREPAID requires 100 percent payment", 400);
         }
 
@@ -57,7 +74,7 @@ const createCheckoutQuote = async (req, res, next) => {
 
         const shippingAddress = await checkoutAddress(body.shippingAddress, customer);
         const customerId = String(customer._id);
-        const cart = await Cart.findOne({ customerId }).lean();
+        const cart = checkoutMode === "CART" ? await Cart.findOne({ customerId }).lean() : null;
         const lines = body.items !== undefined
             ? body.items
             : (cart?.items || []).map(item => ({
@@ -66,11 +83,20 @@ const createCheckoutQuote = async (req, res, next) => {
                 quantity: item.quantity,
             }));
         normalizedCheckoutLines(lines);
+        if (checkoutMode === "BUY_NOW" && lines.length !== 1) {
+            throw orderError("Buy Now checkout must contain exactly one product pack", 400);
+        }
         const couponCode = body.couponCode !== undefined
             ? body.couponCode.trim().toUpperCase()
-            : String(cart?.couponCode || "").trim().toUpperCase();
+            : (checkoutMode === "CART" ? String(cart?.couponCode || "").trim().toUpperCase() : "");
 
-        const preQuote = await calculateOrderTotals(lines, couponCode, null, paymentType, percentage);
+        let paymentType = requestedPaymentType;
+        let preQuote = await calculateOrderTotals(lines, couponCode, null, paymentType, percentage);
+        if (!paymentType) {
+            paymentType = preQuote.allowedPaymentTypes[0] || null;
+            if (!paymentType) throw orderError("No payment method is available for this checkout", 409, "PAYMENT_NOT_AVAILABLE");
+            preQuote = await calculateOrderTotals(lines, couponCode, null, paymentType, percentage);
+        }
 
         const shipping = await getShippingQuote({
             pincode: shippingAddress.pincode,
@@ -102,6 +128,7 @@ const createCheckoutQuote = async (req, res, next) => {
         const quoteDoc = await CheckoutQuote.create({
             quoteId,
             customerId,
+            checkoutMode,
             items: quoteItems,
             itemsHash: hashNormalizedLines(lines),
             shippingAddress,
@@ -151,6 +178,10 @@ const createCheckoutQuote = async (req, res, next) => {
                 expiresAt: quoteDoc.expiresAt,
                 paymentType: quoteDoc.paymentType,
                 advancePercentage: quoteDoc.advancePercentage,
+                minimumPartialPaymentPercentage: resolveMinimumPartialPercentage(
+                    calculated.verifiedItems.map(item => item.variant),
+                    calculated.policySnapshot
+                ),
                 allowedPaymentTypes: quoteDoc.allowedPaymentTypes,
                 couponCode: quoteDoc.couponCode,
                 coupon: calculated.couponSnapshot,

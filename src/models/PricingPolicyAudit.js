@@ -13,4 +13,5 @@ const PricingPolicyAuditSchema = new mongoose.Schema({
 
 PricingPolicyAuditSchema.index({ policyKey: 1, policyVersion: -1 });
 
-module.exports = mongoose.model("PricingPolicyAudit", PricingPolicyAuditSchema, "pricing_policy_audits");
+require("./operationalRecord")(PricingPolicyAuditSchema, "pricing_policy_audit");
+module.exports = mongoose.model("PricingPolicyAudit", PricingPolicyAuditSchema);

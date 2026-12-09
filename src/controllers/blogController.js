@@ -4,6 +4,8 @@ const mongoose = require("mongoose");
 const { createHash, randomUUID } = require("node:crypto");
 const { getRedisClient } = require("../config/redis");
 const { canonicalCatalogImage, signCatalogImage } = require("../config/gcs");
+const { attachAdminMedia, enqueueBlogMediaCleanup, cleanupAdminMediaBatch } = require("../services/adminMediaLifecycle");
+const logger = require("../config/logger");
 
 async function withBlogImages(blog) {
     const row = blog.toObject?.() ?? { ...blog };
@@ -162,19 +164,64 @@ const getPublishedBlog = async (req, res, next) => {
     } catch (error) { return next(error); }
 };
 
-const editableFields = new Set(("slug title shortTitle englishTitle summary content category tags featuredImage isFeatured author crop readTime keyPoints symptoms deficiencyTable causes treatmentTable precautions faqs recommendedProductIds relatedPostIds metaTitle metaDescription").split(" "));
+const editableFields = new Set(("version slug title shortTitle englishTitle summary content category tags featuredImage isFeatured author crop readTime keyPoints symptoms deficiencyTable causes treatmentTable precautions faqs recommendedProductIds relatedPostIds metaTitle metaDescription").split(" "));
 const badRequest = () => Object.assign(new Error("Invalid blog fields"), { status: 400 });
 
-async function applyBlogEdits(blog, body, actor) {
+function validateStringList(value, maximumItems, maximumLength) {
+    if (!Array.isArray(value) || value.length > maximumItems
+        || value.some(item => typeof item !== "string" || !item.trim() || item.length > maximumLength)) throw badRequest();
+}
+
+function validateBlogTable(value) {
+    if (value === null) return;
+    if (!value || typeof value !== "object" || Array.isArray(value)
+        || Object.keys(value).some(key => !["title", "headers", "rows"].includes(key))
+        || typeof value.title !== "string" || !value.title.trim() || value.title.length > 240
+        || !Array.isArray(value.headers) || value.headers.length < 2 || value.headers.length > 8
+        || value.headers.some(header => typeof header !== "string" || !header.trim() || header.length > 120)
+        || !Array.isArray(value.rows) || value.rows.length > 100
+        || value.rows.some(row => !Array.isArray(row) || row.length !== value.headers.length
+            || row.some(cell => typeof cell !== "string" || cell.length > 2000))) throw badRequest();
+}
+
+async function applyBlogEdits(blog, body, actor, session = null) {
     if (!body || typeof body !== "object" || Array.isArray(body)
         || Object.keys(body).some(field => !editableFields.has(field))) throw badRequest();
+    if (body.version !== undefined) {
+        if (!Number.isSafeInteger(body.version) || body.version < 0) throw badRequest();
+        if (body.version !== (blog.__v ?? 0)) throw Object.assign(new Error("Blog changed since it was loaded. Reload before saving."), { status: 409, code: "BLOG_VERSION_CONFLICT" });
+        body = { ...body };
+        delete body.version;
+    }
     if (Object.hasOwn(body, "recommendedProductIds")) {
         const ids = body.recommendedProductIds;
         if (!Array.isArray(ids) || ids.length > 30 || ids.some(id => typeof id !== "string" || !mongoose.isObjectIdOrHexString(id))) throw badRequest();
         const unique = [...new Set(ids.map(id => id.toLowerCase()))];
-        if (await Product.countDocuments({ _id: { $in: unique }, isDeleted: false }) !== unique.length) throw badRequest();
+        const productCountQuery = Product.countDocuments({ _id: { $in: unique }, isDeleted: false });
+        if (session) productCountQuery.session(session);
+        if (await productCountQuery !== unique.length) throw badRequest();
         body = { ...body, recommendedProductIds: unique };
     }
+    for (const field of ["tags", "keyPoints", "symptoms", "precautions"]) {
+        if (Object.hasOwn(body, field)) validateStringList(body[field], field === "tags" ? 30 : 50, field === "tags" ? 80 : 1000);
+    }
+    if (Object.hasOwn(body, "tags")) body = { ...body, tags: [...new Map(body.tags.map(tag => [tag.trim().toLowerCase(), tag.trim()])).values()] };
+    if (Object.hasOwn(body, "causes") && (!Array.isArray(body.causes) || body.causes.length > 50
+        || body.causes.some(item => !item || typeof item !== "object" || Array.isArray(item)
+            || Object.keys(item).some(key => !["title", "desc"].includes(key))
+            || typeof item.title !== "string" || !item.title.trim() || item.title.length > 240
+            || typeof item.desc !== "string" || item.desc.length > 3000))) throw badRequest();
+    if (Object.hasOwn(body, "faqs") && (!Array.isArray(body.faqs) || body.faqs.length > 50
+        || body.faqs.some(item => !item || typeof item !== "object" || Array.isArray(item)
+            || Object.keys(item).some(key => !["q", "a"].includes(key))
+            || typeof item.q !== "string" || !item.q.trim() || item.q.length > 500
+            || typeof item.a !== "string" || !item.a.trim() || item.a.length > 3000))) throw badRequest();
+    for (const field of ["deficiencyTable", "treatmentTable"]) if (Object.hasOwn(body, field)) validateBlogTable(body[field]);
+    if (Object.hasOwn(body, "featuredImage") && (!body.featuredImage || typeof body.featuredImage !== "object"
+        || Array.isArray(body.featuredImage) || Object.keys(body.featuredImage).some(key => !["url", "altText"].includes(key))
+        || (body.featuredImage.url !== undefined && typeof body.featuredImage.url !== "string")
+        || (body.featuredImage.altText !== undefined && typeof body.featuredImage.altText !== "string"))) throw badRequest();
+    if (Object.hasOwn(body, "relatedPostIds")) validateStringList(body.relatedPostIds, 10, 180);
     if (Object.hasOwn(body, "content")) body = { ...body, content: Blog.sanitizeContent(body.content) };
     blog.set(body);
     blog.updatedBy = actor;
@@ -186,34 +233,69 @@ const withAdminBlog = operation => async (req, res, next) => {
         const blog = req.params.id ? await Blog.findById(req.params.id) : null;
         if (req.params.id && !blog) return res.status(404).json({ success: false, message: "Blog not found" });
         return await operation(req, res, blog);
-    } catch (error) { return next(error); }
+    } catch (error) {
+        if (error?.name === "VersionError") return next(Object.assign(new Error("Blog changed while you were editing it. Reload and retry."), { status: 409, code: "BLOG_VERSION_CONFLICT" }));
+        return next(error);
+    }
 };
 
 const listAdminBlogs = withAdminBlog(async (req, res) => {
     const { page, size } = parsePagination(req);
-    const total = await Blog.countDocuments();
-    const blogs = await Blog.find().sort({ updatedAt: -1, _id: -1 }).skip((page - 1) * size).limit(size).lean();
-    return res.json({ success: true, blogs: await Promise.all(blogs.map(withBlogImages)), total, page, size });
+    const filter = {};
+    if (req.query.status === "DRAFT" || req.query.status === "ARCHIVED") filter.status = req.query.status;
+    else if (req.query.status === "PUBLISHED") Object.assign(filter, { status: "PUBLISHED", publishedAt: { $lte: new Date() } });
+    else if (req.query.status === "SCHEDULED") Object.assign(filter, { status: "PUBLISHED", publishedAt: { $gt: new Date() } });
+    if (req.query.category) filter.category = String(req.query.category).trim();
+    if (req.query.tag) filter.tags = String(req.query.tag).trim();
+    if (req.query.featured !== undefined) filter.isFeatured = req.query.featured === "true";
+    if (req.query.search) {
+        const escaped = String(req.query.search).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        filter.$or = ["title", "slug", "summary", "category"].map(field => ({ [field]: { $regex: escaped, $options: "i" } }));
+    }
+    const total = await Blog.countDocuments(filter);
+    const skip = (page - 1) * size;
+    const blogs = total > skip
+        ? await Blog.find(filter)
+            .select("_id __v title slug summary category tags isFeatured featuredImage author crop readTime publishedAt updatedAt statusHistory")
+            .sort({ updatedAt: -1, _id: -1 }).skip(skip).limit(size).lean()
+        : [];
+    return res.json({ success: true, blogs: await Promise.all(blogs.map(withBlogImages)), total, page, size, pages: Math.ceil(total / size) });
 });
 const getAdminBlog = withAdminBlog(async (_req, res, blog) => res.json({ success: true, blog: await withBlogImages(blog) }));
 const createBlog = withAdminBlog(async (req, res) => {
     const actor = req.user.id;
-    const blog = new Blog({ createdBy: actor, statusHistory: [{ status: "DRAFT", actor, occurredAt: new Date() }] });
-    await applyBlogEdits(blog, req.body, actor);
-    await blog.save();
+    const blog = await mongoose.connection.transaction(async session => {
+        const draft = new Blog({ createdBy: actor, statusHistory: [{ status: "DRAFT", actor, occurredAt: new Date() }] });
+        await applyBlogEdits(draft, req.body, actor, session);
+        await attachAdminMedia("BLOG", null, draft.toObject(), session);
+        return draft.save({ session });
+    });
     await invalidateBlogCache();
     return res.status(201).json({ success: true, blog: await withBlogImages(blog) });
 });
-const updateBlog = withAdminBlog(async (req, res, blog) => {
-    await applyBlogEdits(blog, req.body, req.user.id);
-    await blog.save();
+const updateBlog = withAdminBlog(async (req, res, preloadedBlog) => {
+    let cleanupQueued = false;
+    const blog = await mongoose.connection.transaction(async session => {
+        const current = await Blog.findById(preloadedBlog._id).session(session);
+        if (!current) return null;
+        const previous = current.toObject();
+        await applyBlogEdits(current, req.body, req.user.id, session);
+        await attachAdminMedia("BLOG", previous, current.toObject(), session);
+        cleanupQueued = (await enqueueBlogMediaCleanup(previous, current.toObject(), session)) > 0;
+        return current.save({ session });
+    });
+    if (!blog) return res.status(404).json({ success: false, message: "Blog not found" });
+    if (cleanupQueued) await cleanupAdminMediaBatch().catch(error => logger.error("admin_media.blog_cleanup_immediate_attempt_failed", { errorName: error?.name }));
     await invalidateBlogCache();
     return res.json({ success: true, blog: await withBlogImages(blog) });
 });
 const publishBlog = withAdminBlog(async (req, res, blog) => {
     const body = req.body ?? {};
     if (typeof body !== "object" || Array.isArray(body)
-        || Object.keys(body).some(field => !["status", "publishedAt"].includes(field))) throw badRequest();
+        || Object.keys(body).some(field => !["status", "publishedAt", "version"].includes(field))) throw badRequest();
+    if (body.version !== undefined && (!Number.isSafeInteger(body.version) || body.version < 0 || body.version !== (blog.__v ?? 0))) {
+        throw Object.assign(new Error("Blog changed since it was loaded. Reload before updating publication."), { status: 409, code: "BLOG_VERSION_CONFLICT" });
+    }
     const { status = "PUBLISHED", publishedAt } = body;
     if (!["DRAFT", "PUBLISHED", "ARCHIVED"].includes(status) || (publishedAt !== undefined && (
         status !== "PUBLISHED" || typeof publishedAt !== "string"
@@ -232,10 +314,20 @@ const publishBlog = withAdminBlog(async (req, res, blog) => {
     await invalidateBlogCache();
     return res.json({ success: true, blog: await withBlogImages(blog) });
 });
-const deleteBlog = withAdminBlog(async (_req, res, blog) => {
-    if ((await Blog.deleteOne({ _id: blog._id, __v: blog.__v ?? { $exists: false } })).deletedCount !== 1) {
-        throw Object.assign(new Error("Blog changed during deletion"), { status: 409 });
-    }
+const deleteBlog = withAdminBlog(async (_req, res, preloadedBlog) => {
+    let cleanupQueued = false;
+    await mongoose.connection.transaction(async session => {
+        const blog = await Blog.findById(preloadedBlog._id).session(session);
+        if (!blog) return;
+        if (_req.body?.version !== undefined && _req.body.version !== blog.__v) {
+            throw Object.assign(new Error("Blog changed since it was loaded. Reload before deleting."), { status: 409, code: "BLOG_VERSION_CONFLICT" });
+        }
+        const previous = blog.toObject();
+        cleanupQueued = (await enqueueBlogMediaCleanup(previous, null, session)) > 0;
+        const result = await Blog.deleteOne({ _id: blog._id, __v: blog.__v }, { session });
+        if (result.deletedCount !== 1) throw Object.assign(new Error("Blog changed during deletion"), { status: 409, code: "BLOG_VERSION_CONFLICT" });
+    });
+    if (cleanupQueued) await cleanupAdminMediaBatch().catch(error => logger.error("admin_media.blog_cleanup_immediate_attempt_failed", { errorName: error?.name }));
     await invalidateBlogCache();
     return res.json({ success: true });
 });

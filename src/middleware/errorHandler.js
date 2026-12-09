@@ -4,7 +4,7 @@ const logger = require("../config/logger");
 
 function normalizeError(err) {
     if (err?.code === "REQUEST_VALIDATION") {
-        return { status: 400, message: "Request validation failed", details: err.validationIssues };
+        return { status: 400, message: "Request validation failed", code: "REQUEST_VALIDATION", details: err.validationIssues };
     }
     if (err?.type === "entity.too.large") {
         return { status: 413, message: "Request body is too large" };
@@ -29,7 +29,7 @@ function normalizeError(err) {
         return { status: 409, message: "A record with these details already exists" };
     }
     if (err?.name === "VersionError") {
-        return { status: 409, message: "The record changed during this request; retry it" };
+        return { status: 409, message: "The record changed during this request; retry it", code: "VERSION_CONFLICT" };
     }
 
     const status = Number(err?.status || err?.statusCode);
@@ -48,7 +48,10 @@ function normalizeError(err) {
             502: "Upstream service failed",
             504: "Upstream service timed out",
         };
-        return { status, message: messages[status] || "Request could not be processed" };
+        const code = typeof err?.code === "string" && /^[A-Z][A-Z0-9_]{1,79}$/.test(err.code)
+            ? err.code
+            : undefined;
+        return { status, message: messages[status] || "Request could not be processed", ...(code ? { code } : {}) };
     }
     return { status: 500, message: "Internal server error" };
 }
@@ -74,6 +77,7 @@ function errorHandler(err, req, res, next) {
     return res.status(normalized.status).json({
         success: false,
         message: normalized.message,
+        ...(normalized.code ? { code: normalized.code } : {}),
         ...(normalized.details ? { details: normalized.details } : {}),
         requestId: req.requestId,
     });

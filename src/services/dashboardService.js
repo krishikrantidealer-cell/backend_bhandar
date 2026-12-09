@@ -1,8 +1,19 @@
+const mongoose = require('mongoose');
 const Product = require('../models/Product');
 const Category = require('../models/Category');
 const Order = require('../models/Order');
 const Coupon = require('../models/Coupon');
 const Customer = require('../models/Customer');
+const Banner = require('../models/Banner');
+const Blog = require('../models/Blog');
+const Review = require('../models/Review');
+const StorefrontRevision = require('../models/StorefrontRevision');
+const OfflineCase = require('../models/OfflineCase');
+const ManualRefundLedger = require('../models/ManualRefundLedger');
+const ShipmentOperation = require('../models/ShipmentOperation');
+const { isRedisReady } = require('../config/redis');
+const { bucket, reviewBucket } = require('../config/gcs');
+const { getShippingQuoteStatus, getShippingOperationsStatus, getRazorpayStatus } = require('../config/runtimeConfig');
 const catalogImageDelivery = require('./catalogImageDelivery');
 const LOW_STOCK_THRESHOLD = 10;
 const DASHBOARD_LIST_LIMIT = 10;
@@ -15,6 +26,12 @@ const held = { overallStatus: 'HOLD' };
 const returns = { items: { $elemMatch: { itemStatus: 'RETURN_REQUESTED', 'return.status': 'REQUESTED' } } };
 const attention = { $or: [held, pending, returns] };
 const money = value => Math.round(Number(value || 0) * 100) / 100;
+// Dashboard online receipts must not deduct a manual bank transfer refund as
+// though Razorpay had returned it. The gateway-observed refund field is stored
+// in paise; financialSummary amounts are stored in rupees.
+const onlineCapturedExpr = { $ifNull: ['$financialSummary.onlineAmountCaptured', 0] };
+const onlineRefundedExpr = { $divide: [{ $ifNull: ['$payment.providerRefundObservedPaise', 0] }, 100] };
+const onlineRetainedExpr = { $max: [0, { $subtract: [onlineCapturedExpr, onlineRefundedExpr] }] };
 const dayKey = date => new Date(date.getTime() + IST_OFFSET).toISOString().slice(0, 10);
 
 function invalid(message) {
@@ -84,17 +101,23 @@ async function buildDashboard(query, now = new Date()) {
     const attentionFilter = { $and: [reasonFilter, orderSearch, statusFilter] };
     const skip = (options.page - 1) * DASHBOARD_LIST_LIMIT;
     const projection = 'orderNumber overallStatus customerSnapshot.firstName customerSnapshot.lastName customerSnapshot.phoneNumber items.itemStatus items.return.status financialSummary.currentOrderTotal payment.status payment.paymentType fulfillments.status createdAt updatedAt';
-    const [totalProducts, activeCategories, totalCustomers, newCustomers, activeCoupons, analyticsRows, allTimeRows, stockRows, recentOrders, attentionOrders, recentCount, attentionCount, attentionTotal, pendingCount, heldCount, returnCount] = await Promise.all([
-        Product.countDocuments(activeProducts), Category.countDocuments({ isActive: true }),
-        Customer.countDocuments({ role: 'CUSTOMER', accountStatus: { $ne: 'DELETED' } }),
-        Customer.countDocuments({ role: 'CUSTOMER', accountStatus: { $ne: 'DELETED' }, ...dateFilter }),
+    const [totalProducts, inactiveProducts, activeCategories, totalCustomers, blockedCustomers, newCustomers, activeCoupons, scheduledCoupons, expiredCoupons, analyticsRows, allTimeRows, stockRows, recentOrders, attentionOrders, recentCount, attentionCount, attentionTotal, pendingCount, heldCount, returnCount, openOfflineCaseCount, manualRefundRows, completedManualRefundRows, shipmentIssueCount, activeBanners, publishedBlogs, draftBlogs, pendingReviews, hasPublishedStorefront, hasDraftStorefront] = await Promise.all([
+        Product.countDocuments(activeProducts),
+        Product.countDocuments({ status: { $in: ['INACTIVE', 'DRAFT'] }, isDeleted: false }),
+        Category.countDocuments({ isActive: true }),
+        Customer.countDocuments({ role: 'CUSTOMER' }),
+        Customer.countDocuments({ role: 'CUSTOMER', accountStatus: { $in: ['BLOCKED', 'SUSPENDED'] } }),
+        Customer.countDocuments({ role: 'CUSTOMER', ...dateFilter }),
         Coupon.countDocuments({ status: 'ACTIVE', startDate: { $lte: now }, $or: [{ endDate: null }, { endDate: { $gte: now } }] }),
+        Coupon.countDocuments({ status: 'ACTIVE', startDate: { $gt: now } }),
+        Coupon.countDocuments({ $or: [{ status: 'EXPIRED' }, { status: 'ACTIVE', endDate: { $lt: now } }] }),
         Order.aggregate([{ $match: dateFilter }, { $facet: {
             summary: [{ $group: { _id: null, totalOrders: { $sum: 1 },
-                totalNetOnlineRevenue: { $sum: '$financialSummary.netOnlineAmountRetained' }, onlineCaptured: { $sum: '$financialSummary.onlineAmountCaptured' }, onlineRefunded: { $sum: '$financialSummary.refundedTotal' },
+                totalNetOnlineRevenue: { $sum: onlineRetainedExpr }, onlineCaptured: { $sum: onlineCapturedExpr }, onlineRefunded: { $sum: onlineRefundedExpr },
                 codDue: { $sum: { $cond: [{ $in: ['$overallStatus', ['CONFIRMED', 'SHIPPED', 'DELIVERED', 'HOLD']] }, '$financialSummary.codDue', 0] } },
-                revenueOrders: { $sum: { $cond: [{ $gt: ['$financialSummary.netOnlineAmountRetained', 0] }, 1, 0] } } } }],
-            trend: [{ $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: 'Asia/Kolkata' } }, amount: { $sum: '$financialSummary.netOnlineAmountRetained' }, orders: { $sum: 1 } } }, { $sort: { _id: 1 } }],
+                codCollected: { $sum: { $ifNull: ['$payment.codCollected', 0] } },
+                revenueOrders: { $sum: { $cond: [{ $gt: [onlineRetainedExpr, 0] }, 1, 0] } } } }],
+            trend: [{ $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: 'Asia/Kolkata' } }, amount: { $sum: onlineRetainedExpr }, orders: { $sum: 1 } } }, { $sort: { _id: 1 } }],
             statuses: [{ $group: { _id: '$overallStatus', count: { $sum: 1 } } }],
             topProducts: [{ $match: { overallStatus: { $in: ['CONFIRMED', 'SHIPPED', 'DELIVERED'] } } }, { $unwind: '$items' },
                 { $match: { 'items.itemStatus': { $in: ['CONFIRMED', 'DISPATCHED', 'DELIVERED'] } } }, { $sort: { createdAt: -1, _id: -1 } },
@@ -107,7 +130,7 @@ async function buildDashboard(query, now = new Date()) {
                 totalOrders: { $sum: 1 },
                 completedOrders: { $sum: { $cond: [{ $eq: ['$overallStatus', 'DELIVERED'] }, 1, 0] } },
                 processingOrders: { $sum: { $cond: [{ $in: ['$overallStatus', ['PENDING', 'CONFIRMED', 'SHIPPED', 'HOLD']] }, 1, 0] } },
-                totalRevenue: { $sum: '$financialSummary.netOnlineAmountRetained' }
+                totalRevenue: { $sum: onlineRetainedExpr }
             }
         }]),
         Product.aggregate([{ $match: activeProducts }, { $unwind: '$variants' }, { $match: { 'variants.isActive': true, 'variants.stock': { $lt: LOW_STOCK_THRESHOLD } } },
@@ -120,12 +143,24 @@ async function buildDashboard(query, now = new Date()) {
             } }]),
         Order.find(recentFilter).select(projection).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(DASHBOARD_LIST_LIMIT).lean(),
         Order.find(attentionFilter).select(projection).sort({ updatedAt: 1, _id: 1 }).skip(skip).limit(DASHBOARD_LIST_LIMIT).lean(),
-        Order.countDocuments(recentFilter), Order.countDocuments(attentionFilter), Order.countDocuments(attention), Order.countDocuments(pending), Order.countDocuments(held), Order.countDocuments(returns)
+        Order.countDocuments(recentFilter), Order.countDocuments(attentionFilter), Order.countDocuments(attention), Order.countDocuments(pending), Order.countDocuments(held), Order.countDocuments(returns),
+        OfflineCase.countDocuments({ status: { $ne: 'CLOSED' } }),
+        ManualRefundLedger.aggregate([{ $match: { status: { $in: ['APPROVED', 'BANK_TRANSFER_PENDING', 'BANK_TRANSFER_FAILED'] } } }, { $group: { _id: null, count: { $sum: 1 }, amountPaise: { $sum: '$netRefundPaise' } } }]),
+        ManualRefundLedger.aggregate([{ $match: { status: 'BANK_TRANSFER_COMPLETED', transferCompletedAt: { $gte: options.start, $lt: options.end } } }, { $group: { _id: null, count: { $sum: 1 }, amountPaise: { $sum: '$netRefundPaise' } } }]),
+        ShipmentOperation.countDocuments({ $or: [{ bookingState: { $in: ['FAILED', 'UNCERTAIN'] } }, { pickupStatus: { $in: ['PICKUP_EXCEPTION', 'FAILED'] } }, { trackingStatusCanonical: 'DELIVERY_EXCEPTION' }] }),
+        Banner.countDocuments({ isActive: true }),
+        Blog.countDocuments({ status: 'PUBLISHED' }),
+        Blog.countDocuments({ status: 'DRAFT' }),
+        Review.countDocuments({ status: 'PENDING', isDeleted: false }),
+        StorefrontRevision.exists({ status: 'PUBLISHED' }).then(Boolean),
+        StorefrontRevision.exists({ status: 'DRAFT' }).then(Boolean)
     ]);
     const analytics = analyticsRows[0] || {};
     const financial = analytics.summary?.[0] || {};
     const allTime = allTimeRows[0] || {};
     const stock = stockRows[0] || {};
+    const manualRefundSummary = manualRefundRows[0] || {};
+    const completedManualRefundSummary = completedManualRefundRows[0] || {};
     const trendMap = new Map((analytics.trend || []).map(row => [row._id, row]));
     const revenueTrend = [];
     for (let time = options.start.getTime(); time < options.end.getTime(); time += DAY) {
@@ -169,13 +204,24 @@ async function buildDashboard(query, now = new Date()) {
     }));
     return {
         period: { key: options.period, from: options.from, to: options.to, timezone: 'Asia/Kolkata' },
-        summary: { totalProducts, activeCategories, totalCustomers, newCustomers, activeCoupons, totalOrders: Number(financial.totalOrders || 0), totalNetOnlineRevenue: money(financial.totalNetOnlineRevenue),
+        summary: { totalProducts, inactiveProducts, activeCategories, totalCustomers, blockedCustomers, newCustomers, activeCoupons, scheduledCoupons, expiredCoupons, totalOrders: Number(financial.totalOrders || 0), totalNetOnlineRevenue: money(financial.totalNetOnlineRevenue),
             averageNetOnlineRevenuePerPaidOrder: financial.revenueOrders ? money(financial.totalNetOnlineRevenue / financial.revenueOrders) : 0,
             lowStockVariantCount: Number(stock.total?.[0]?.count || 0), outOfStockVariantCount: Number(stock.outOfStock?.[0]?.count || 0),
             attentionOrderCount: attentionTotal, pendingFulfillmentCount: pendingCount, heldOrderCount: heldCount, returnRequestCount: returnCount,
+            openOfflineCaseCount, pendingManualRefundCount: Number(manualRefundSummary.count || 0), completedManualRefundCount: Number(completedManualRefundSummary.count || 0), shipmentIssueCount,
+            activeBanners, publishedBlogs, draftBlogs, pendingReviews, hasPublishedStorefront, hasDraftStorefront,
             allTimeTotalOrders: Number(allTime.totalOrders || 0), allTimeCompletedOrders: Number(allTime.completedOrders || 0),
             allTimeProcessingOrders: Number(allTime.processingOrders || 0), allTimeTotalRevenue: money(allTime.totalRevenue) },
-        payments: { onlineCaptured: money(financial.onlineCaptured), onlineRefunded: money(financial.onlineRefunded), codDue: money(financial.codDue) },
+        payments: { onlineCaptured: money(financial.onlineCaptured), onlineRefunded: money(financial.onlineRefunded), codDue: money(financial.codDue), codCollected: money(financial.codCollected), pendingManualRefunds: money(Number(manualRefundSummary.amountPaise || 0) / 100), completedManualRefunds: money(Number(completedManualRefundSummary.amountPaise || 0) / 100) },
+        readiness: {
+            mongodb: mongoose.connection.readyState === 1,
+            redis: isRedisReady(),
+            gcsConfigured: Boolean(bucket),
+            reviewGcsConfigured: Boolean(reviewBucket),
+            razorpayConfigured: Boolean(getRazorpayStatus(process.env)?.configured),
+            shippingQuoteConfigured: Boolean(getShippingQuoteStatus(process.env)?.configured),
+            shippingOperationsConfigured: Boolean(getShippingOperationsStatus(process.env)?.configured),
+        },
         orderStatuses: STATUSES.map(status => ({ status, count: Number((analytics.statuses || []).find(row => row._id === status)?.count || 0) })),
         topProducts: rawTopProducts.map(row => ({
             productId: row._id,

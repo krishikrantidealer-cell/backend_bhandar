@@ -16,7 +16,7 @@ test("Category model exposes only the finalized top-level fields", () => {
     const actual = new Set(Object.keys(Category.schema.paths));
     const expected = expectedPaths([
         "name", "slug", "description", "displayOrder", "isActive",
-        "bannerTitle", "bannerImage", "iconImage", "cataloguePdf", "subCategories"
+        "bannerTitle", "bannerImage", "mainImage", "cataloguePdf", "subCategories"
     ]);
     assert.deepEqual(actual, expected);
     assert.equal(Category.schema.options.versionKey, "version");
@@ -47,8 +47,9 @@ test("Category rejects legacy fields", () => {
 test("Collection model exposes only the finalized top-level fields", () => {
     const actual = new Set(Object.keys(Collection.schema.paths));
     const expected = expectedPaths([
-        "name", "slug", "description", "priority", "isActive",
-        "bannerTitle", "bannerImage", "stripBanner", "headingType", "subCollections"
+        "name", "slug", "description", "priority", "isActive", "showInCollections",
+        "bannerTitle", "bannerImage", "stripBanner", "headingType", "subCollections",
+        "homepageKey", "homepageOrder", "homepageProductOrder"
     ]);
     assert.deepEqual(actual, expected);
     assert.equal(Collection.schema.options.versionKey, "version");
@@ -68,6 +69,7 @@ test("Collection normalizes slugs and validates embedded subcollection uniquenes
     assert.equal(collection.slug, "shop-by-crop");
     assert.equal(collection.subCollections[0].slug, "rice");
     assert.equal(collection.headingType, "both");
+    assert.equal(collection.showInCollections, true);
 
     collection.subCollections[1].slug = "rice";
     await assert.rejects(collection.validate(), /Subcollection IDs and slugs must be unique/);

@@ -63,12 +63,12 @@ module.exports = async function verifyTaxonomy({ base, http, admin, category, ch
             const png = await sharp({ create: { width: 80, height: 60, channels: 3, background: "#637927" } }).png().toBuffer();
             const image = new Blob([png], { type: "image/png" });
             for (const [slot, prefix] of [
-                ["category-banner", "categories/banner"], ["category-icon", "categories/icon"],
-                ["collection-banner", "collections/banner"], ["collection-strip", "collections/strip"],
+                ["category-banner", "categories/categories_banners"], ["category-main", "categories/categories_main"],
+                ["collection-banner", "collections/collections_mainImage"], ["collection-strip", "collections/collections_banners"],
                 ["subcollection-image", "collections/subcollection"],
             ]) media[slot] = await verifyUpload(slot, image, "fixture.png", prefix, "image/webp");
             media.pdf = await verifyUpload("category-catalogue", new Blob([blankPdf()], { type: "application/pdf" }),
-                "fixture.pdf", "categories/catalogue", "application/pdf");
+                "fixture.pdf", "categories/categories_cataloguePdf", "application/pdf");
             check((await fetch(media.pdf.canonical, { method: "HEAD" })).ok, false);
         }
         const changed = (async () => {
@@ -79,15 +79,22 @@ module.exports = async function verifyTaxonomy({ base, http, admin, category, ch
         })();
         const child = category.subCategories[0];
         const categoryPath = `/api/categories/${category._id}`;
+        const duplicateCategorySlug = await http("POST", "/api/categories", {
+            name: "Duplicate taxonomy slug fixture", slug: child.slug,
+        }, admin);
+        check(duplicateCategorySlug.status, 409);
+        check(duplicateCategorySlug.body.code, "SLUG_CONFLICT");
         const categoryData = { name: category.name, version: category.version,
             subCategories: [{ _id: child._id, name: child.name, displayOrder: 8, isActive: false }],
-            bannerImage: media["category-banner"]?.signed, iconImage: media["category-icon"]?.signed, cataloguePdf: media.pdf?.signed };
+            bannerImage: media["category-banner"]?.signed, mainImage: media["category-main"]?.signed, cataloguePdf: media.pdf?.signed };
         const categoryEdit = await http("PUT", categoryPath, categoryData, admin);
         check(categoryEdit.status, 200);
         check(await changed, { type: "taxonomy.changed" });
         check((await http("GET", `/api/categories/${child._id.toUpperCase()}`)).status, 404);
         check((await http("GET", `/api/products?categoryId=${child._id.toUpperCase()}`)).body.total, 0);
-        check((await http("PUT", categoryPath, categoryData, admin)).status, 409);
+        const staleCategory = await http("PUT", categoryPath, categoryData, admin);
+        check(staleCategory.status, 409);
+        check(staleCategory.body.code, "CATEGORY_VERSION_CONFLICT");
         const categoryRetain = await http("PUT", categoryPath, {
             name: category.name, version: categoryEdit.body.data.version, subCategories: [{ _id: child._id, name: "Renamed child" }],
         }, admin);
@@ -108,7 +115,9 @@ module.exports = async function verifyTaxonomy({ base, http, admin, category, ch
         const saved = await http("PUT", collectionPath, update, admin);
         check(saved.status, 200);
         check(saved.body.data.subCollections[0].isActive, false);
-        check((await http("PUT", collectionPath, update, admin)).status, 409);
+        const staleCollection = await http("PUT", collectionPath, update, admin);
+        check(staleCollection.status, 409);
+        check(staleCollection.body.code, "COLLECTION_VERSION_CONFLICT");
         check((await http("GET", `/api/collections/${sub._id.toUpperCase()}`)).status, 404);
         const adminCategory = await http("GET", `/api/categories/admin/${category._id}`, undefined, admin);
         const adminCollection = await http("GET", `/api/collections/admin/${collection._id}`, undefined, admin);
@@ -119,7 +128,7 @@ module.exports = async function verifyTaxonomy({ base, http, admin, category, ch
                 Category.findById(category._id).lean(), Collection.findById(collection._id).lean(),
             ]);
             check(categoryDoc.bannerImage, media["category-banner"].canonical);
-            check(categoryDoc.iconImage, media["category-icon"].canonical);
+            check(categoryDoc.mainImage, media["category-main"].canonical);
             check(categoryDoc.cataloguePdf, media.pdf.canonical);
             check(collectionDoc.bannerImage, media["collection-banner"].canonical);
             check(collectionDoc.stripBanner, media["collection-strip"].canonical);

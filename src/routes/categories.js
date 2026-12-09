@@ -23,11 +23,12 @@ const validateAdminCategoryList = validateRequest({ query: {
     sort: { type: "string", enum: ["display_order", "name_asc", "name_desc", "newest"] }
 } });
 const validateCategoryWrite = validateRequest({ body: {
+    version: { type: "integer", min: 0 },
     name: { type: "string", required: true, nonEmpty: true, maxLength: 120 },
     slug: { type: "string", maxLength: 120 }, description: { type: "string", maxLength: 5000 },
     displayOrder: { type: "integer", min: 0 }, isActive: { type: "boolean" },
     bannerTitle: { type: "string", maxLength: 160 }, bannerImage: { type: "string", maxLength: 2048 },
-    iconImage: { type: "string", maxLength: 2048 }, cataloguePdf: { type: "string", maxLength: 2048 },
+    mainImage: { type: "string", maxLength: 2048 }, cataloguePdf: { type: "string", maxLength: 2048 },
     subCategories: { type: "array", maxItems: 100 }
 } });
 

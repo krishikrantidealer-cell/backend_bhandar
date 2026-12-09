@@ -12,7 +12,7 @@ const ReviewSchema = new mongoose.Schema({
     video: { type: String, default: "", maxlength: 2048 },
     isAnonymous: { type: Boolean, default: false },
     isVerifiedBuyer: { type: Boolean, default: false },
-    status: { type: String, enum: ["APPROVED", "PENDING", "REJECTED"], default: "PENDING", set: value => String(value || "PENDING").toUpperCase(), index: true },
+    status: { type: String, enum: ["APPROVED", "PENDING", "REJECTED"], default: "APPROVED", set: value => String(value || "APPROVED").toUpperCase(), index: true },
     isDeleted: { type: Boolean, default: false, index: true }
 }, { timestamps: true, versionKey: "version", strict: "throw" });
 

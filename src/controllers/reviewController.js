@@ -19,12 +19,13 @@ const validUrl = (value) => {
     try { return new URL(value).protocol === "https:"; } catch { return false; }
 };
 
-const reviewView = async (review, { includeStatus = false } = {}) => ({
+const reviewView = async (review, { includeStatus = false, isVerifiedCustomer = false } = {}) => ({
     id: String(review._id),
     productId: String(review.productId),
     customerName: review.isAnonymous ? "Anonymous" : ([review.firstName, review.lastName].filter(Boolean).join(" ") || "Customer"),
     isAnonymous: Boolean(review.isAnonymous),
     isVerifiedBuyer: Boolean(review.isVerifiedBuyer),
+    isVerifiedCustomer: Boolean(isVerifiedCustomer),
     rating: Number(review.rating) || 5,
     title: review.title || "",
     comment: review.comment || "",
@@ -34,6 +35,20 @@ const reviewView = async (review, { includeStatus = false } = {}) => ({
     createdAt: review.createdAt ? review.createdAt.toISOString() : new Date().toISOString(),
     updatedAt: review.updatedAt ? review.updatedAt.toISOString() : null
 });
+
+async function loadVerifiedCustomerIds(reviews) {
+    const rawIds = [...new Set((reviews || []).map((review) => review?.customerId).filter(Boolean).map((id) => String(id)))];
+    if (!rawIds.length) return new Set();
+    const idValues = rawIds.flatMap((id) => Customer.idValues(id));
+    const customers = await Customer.find({ _id: { $in: idValues } })
+        .select("_id isPhoneVerified isProfileComplete")
+        .lean();
+    return new Set(
+        customers
+            .filter((customer) => Boolean(customer.isPhoneVerified && customer.isProfileComplete))
+            .map((customer) => String(customer._id))
+    );
+}
 
 async function isVerifiedBuyer(customerId, productId) {
     return Boolean(await Order.exists({
@@ -51,7 +66,7 @@ function pagination(query, maxLimit = 50) {
 exports.getMyReviews = async (req, res, next) => {
     try {
         res.set("Cache-Control", "private, no-store");
-        const customer = await Customer.findByAnyId(req.user.id).select("_id").lean();
+        const customer = await Customer.findByAnyId(req.user.id).select("_id isPhoneVerified isProfileComplete").lean();
         if (!customer) return res.status(404).json({ success: false, message: "Customer not found" });
         const { page, limit, skip } = pagination(req.query, 50);
         const filter = { customerId: customer._id, isDeleted: false };
@@ -59,7 +74,8 @@ exports.getMyReviews = async (req, res, next) => {
             Review.countDocuments(filter),
             Review.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit).lean()
         ]);
-        const reviews = await Promise.all(rows.map((review) => reviewView(review, { includeStatus: true })));
+        const isVerifiedCustomer = Boolean(customer.isPhoneVerified && customer.isProfileComplete);
+        const reviews = await Promise.all(rows.map((review) => reviewView(review, { includeStatus: true, isVerifiedCustomer })));
         return res.json({ success: true, total, page, limit, pages: Math.ceil(total / limit), reviews });
     } catch (error) { return next(error); }
 };
@@ -100,10 +116,13 @@ exports.getAdminReviews = async (req, res, next) => {
             Review.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit).lean()
         ]);
         const productIds = [...new Set(rows.map((review) => String(review.productId)))];
-        const products = await Product.find({ _id: { $in: productIds } }).select("title slug").lean();
+        const [products, verifiedCustomerIds] = await Promise.all([
+            Product.find({ _id: { $in: productIds } }).select("title slug").lean(),
+            loadVerifiedCustomerIds(rows)
+        ]);
         const productById = new Map(products.map((product) => [String(product._id), product]));
         const reviews = await Promise.all(rows.map(async (review) => ({
-            ...await reviewView(review, { includeStatus: true }),
+            ...await reviewView(review, { includeStatus: true, isVerifiedCustomer: verifiedCustomerIds.has(String(review.customerId)) }),
             customerId: String(review.customerId),
             product: productById.get(String(review.productId)) || null
         })));
@@ -156,12 +175,14 @@ exports.getReviews = async (req, res, next) => {
             totalReviews,
             distribution
         };
+        const verifiedCustomerIds = await loadVerifiedCustomerIds(reviews);
         const formatted = await Promise.all(reviews.map(async (review) => ({
             id: review._id.toString(),
             productId: review.productId,
             customerName: review.isAnonymous ? "Anonymous" : ([review.firstName, review.lastName].filter(Boolean).join(" ") || "Customer"),
             isAnonymous: Boolean(review.isAnonymous),
             isVerifiedBuyer: Boolean(review.isVerifiedBuyer),
+            isVerifiedCustomer: verifiedCustomerIds.has(String(review.customerId)),
             rating: Number(review.rating) || 5,
             title: review.title || "",
             comment: review.comment || "",
@@ -195,7 +216,7 @@ exports.createReview = async (req, res, next) => {
         if (!mongoose.isValidObjectId(productId.trim())) return res.status(400).json({ success: false, message: "productId is invalid" });
         const [product, customer] = await Promise.all([
             Product.exists({ _id: productId.trim(), status: "ACTIVE", isDeleted: false }),
-            Customer.findByAnyId(req.user.id).select("firstName lastName accountStatus").lean()
+            Customer.findByAnyId(req.user.id).select("firstName lastName accountStatus isPhoneVerified isProfileComplete").lean()
         ]);
         if (!product) return res.status(404).json({ success: false, message: "Product not found" });
         if (customer?.accountStatus !== "ACTIVE") return res.status(403).json({ success: false, message: "An active customer account is required" });
@@ -213,6 +234,7 @@ exports.createReview = async (req, res, next) => {
         const submittedMediaUrls = images.map(url => ({ url, type: "image" }));
         if (video) submittedMediaUrls.push({ url: video, type: "video" });
         ownerId = String(customer._id);
+        const isVerifiedCustomer = Boolean(customer.isPhoneVerified && customer.isProfileComplete);
         const isVerifiedBuyer = await isVerifiedBuyerForReview(customer._id, product._id);
         const stagedMedia = await Promise.all(submittedMediaUrls.map(({ url, type }) => verifyReviewMediaOwnership(url, req.user.id, type)));
         if (stagedMedia.some(media => !media)) return res.status(400).json({ success: false, message: "Review media must be uploaded by this customer and match its image or video field" });
@@ -261,24 +283,28 @@ exports.createReview = async (req, res, next) => {
                 comment: reviewComment,
                 images: finalizedImages,
                 video: finalizedVideo,
-                status: "PENDING",
+                status: "APPROVED",
                 isVerifiedBuyer,
                 isDeleted: false
             }], { session });
+            await Product.refreshRatingSummary(product._id, session);
             if (promotionObjectNames.length) {
-                await ReviewMediaAsset.updateMany({ objectName: { $in: promotionObjectNames }, reviewId, status: "PROMOTING" }, {
+                const attached = await ReviewMediaAsset.updateMany({ objectName: { $in: promotionObjectNames }, reviewId, status: "PROMOTING" }, {
                     $set: { status: "ATTACHED" }, $unset: { leaseUntil: "" }
                 }, { session });
-                await ReviewMediaAsset.updateMany({ objectName: { $in: claimedObjectNames }, customerId: ownerId, status: "ATTACHING" }, {
+                const released = await ReviewMediaAsset.updateMany({ objectName: { $in: claimedObjectNames }, customerId: ownerId, status: "ATTACHING" }, {
                     $set: { status: "CLEANUP_PENDING", nextAttemptAt: new Date() },
                     $unset: { leaseUntil: "", expiresAt: "" }
                 }, { session });
+                if (attached.modifiedCount !== promotionObjectNames.length || released.modifiedCount !== claimedObjectNames.length) {
+                    throw Object.assign(new Error("Review media expired while saving. Upload it again."), { status: 409, code: "REVIEW_MEDIA_CLAIM_CONFLICT" });
+                }
             }
         });
         await cleanupReviewMediaBatch().catch(() => {});
         return res.status(201).json({ success: true, review: {
             id: review._id.toString(), productId: review.productId,
-            customerName: review.customerName, isAnonymous: review.isAnonymous, isVerifiedBuyer, status: review.status,
+            customerName: review.customerName, isAnonymous: review.isAnonymous, isVerifiedBuyer, isVerifiedCustomer, status: review.status,
             rating: review.rating, title: review.title, comment: review.comment,
             images: responseImages, video: responseVideo, createdAt: review.createdAt.toISOString()
         } });

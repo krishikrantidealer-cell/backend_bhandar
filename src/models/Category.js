@@ -42,8 +42,8 @@ const CategorySchema = new mongoose.Schema(
         displayOrder: { type: Number, default: 0, min: 0, validate: Number.isInteger },
         isActive: { type: Boolean, default: true },
         bannerTitle: { type: String, default: "", trim: true, maxlength: 160 },
+        mainImage: { type: String, default: "", trim: true, maxlength: 2048 },
         bannerImage: { type: String, default: "", trim: true, maxlength: 2048 },
-        iconImage: { type: String, default: "", trim: true, maxlength: 2048 },
         cataloguePdf: { type: String, default: "", trim: true, maxlength: 2048 },
         subCategories: { type: [SubCategorySchema], default: [] }
     },

@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const Collection = require("../models/Collection");
 const Product = require("../models/Product");
 const { canonicalTaxonomyImage, signTaxonomyImage, signCommittedTaxonomyImage } = require("../config/gcs");
+const { attachAdminMedia, enqueueReplacedMedia } = require("../services/adminMediaLifecycle");
 const withTaxonomyWrite = require("../services/taxonomyWrite");
 
 const withCollectionImages = async (collection, sign = signTaxonomyImage) => ({
@@ -69,14 +70,15 @@ const normalizeSubCollections = (value, existing = []) => {
 };
 
 const collectionPayload = (input, existing = null) => {
-    const allowed = ["name", "slug", "description", "priority", "isActive", "bannerTitle", "bannerImage", "stripBanner", "headingType", "subCollections"];
+    const allowed = ["name", "slug", "description", "priority", "isActive", "showInCollections", "bannerTitle", "bannerImage", "stripBanner", "headingType", "subCollections"];
     if (existing) allowed.push("version");
     if (Object.keys(input).some(key => !allowed.includes(key))) throw httpError("Unsupported collection field");
     if (input.version !== undefined) {
         if (!Number.isSafeInteger(input.version) || input.version < 0) throw httpError("Invalid collection version");
-        if (input.version !== (existing?.version ?? 0)) throw httpError("Collection has changed. Refresh before saving.", 409);
+        if (input.version !== (existing?.version ?? 0)) throw httpError("Collection has changed. Refresh before saving.", 409, "COLLECTION_VERSION_CONFLICT");
     }
     if (input.isActive !== undefined && typeof input.isActive !== "boolean") throw httpError("isActive must be boolean");
+    if (input.showInCollections !== undefined && typeof input.showInCollections !== "boolean") throw httpError("showInCollections must be boolean");
     if (input.headingType !== undefined && !["strip_banner", "text", "both"].includes(input.headingType)) throw httpError("headingType is invalid");
     const name = String(input.name ?? existing?.name ?? "").trim();
     if (!name) throw httpError("Collection name is required");
@@ -87,6 +89,7 @@ const collectionPayload = (input, existing = null) => {
         description: String(input.description ?? existing?.description ?? "").trim(),
         priority: toNonNegativeInteger(input.priority, existing?.priority ?? 0),
         isActive: input.isActive === undefined ? (existing?.isActive ?? true) : Boolean(input.isActive),
+        showInCollections: input.showInCollections === undefined ? (existing?.showInCollections ?? true) : input.showInCollections,
         bannerTitle: String(input.bannerTitle ?? existing?.bannerTitle ?? name).trim(),
         bannerImage: canonicalTaxonomyImage(String(input.bannerImage ?? existing?.bannerImage ?? "").trim()),
         stripBanner: canonicalTaxonomyImage(String(input.stripBanner ?? existing?.stripBanner ?? "").trim()),
@@ -132,10 +135,10 @@ const collectionRootLookup = identifier => {
 };
 
 const activeCollection = ({
-    _id, name, slug, description, priority, isActive, bannerTitle, bannerImage, stripBanner, headingType,
+    _id, name, slug, description, priority, isActive, showInCollections, bannerTitle, bannerImage, stripBanner, headingType,
     createdAt, updatedAt, version, subCollections
 }) => ({
-    _id, name, slug, description, priority, isActive, bannerTitle, bannerImage, stripBanner, headingType,
+    _id, name, slug, description, priority, isActive, showInCollections: showInCollections !== false, bannerTitle, bannerImage, stripBanner, headingType,
     createdAt, updatedAt, version,
     subCollections: (subCollections || []).filter(item => item.isActive)
         .map(({ _id, name, slug, image, isActive }) => ({ _id, name, slug, image, isActive }))
@@ -149,7 +152,7 @@ const assignedCollectionFilter = (entity, { includeLegacyFallbacks = false } = {
 const parseAdminListQuery = query => {
     const page = Number(query.page || 1);
     const limit = Number(query.limit || 100);
-    const filter = {};
+    const filter = { homepageKey: { $exists: false } };
     if (query.status === "ACTIVE") filter.isActive = true;
     if (query.status === "INACTIVE") filter.isActive = false;
     if (query.search) {
@@ -200,7 +203,13 @@ const attachAdminProductCounts = async collections => {
             count: `${counts.get(String(item._id)) || 0} ${(counts.get(String(item._id)) || 0) === 1 ? "Product" : "Products"}`
         }));
         const productsCount = parentCounts.get(String(collection._id)) || 0;
-        return { ...collection, productsCount, count: `${productsCount} ${productsCount === 1 ? "Product" : "Products"}`, subCollections };
+        return {
+            ...collection,
+            showInCollections: collection.showInCollections !== false,
+            productsCount,
+            count: `${productsCount} ${productsCount === 1 ? "Product" : "Products"}`,
+            subCollections
+        };
     });
 };
 
@@ -223,7 +232,7 @@ const getAdminCollections = async (req, res, next) => {
 const getAdminCollectionById = async (req, res, next) => {
     res.set("Cache-Control", "no-store");
     try {
-        const collection = await Collection.findById(req.params.id).lean();
+        const collection = await Collection.findOne({ _id: req.params.id, homepageKey: { $exists: false } }).lean();
         if (!collection) return res.status(404).json({ success: false, message: "Collection not found" });
         const [row] = await attachAdminProductCounts([collection]);
         const withCounts = await withCollectionImages(row);
@@ -257,7 +266,7 @@ const attachProductCounts = async collection => {
 // GET /api/collections
 const getCollections = async (req, res, next) => {
     try {
-        const rows = await Collection.find({ isActive: true })
+        const rows = await Collection.find({ isActive: true, showInCollections: { $ne: false }, homepageKey: { $exists: false } })
             .sort({ priority: -1, name: 1, _id: 1 })
             .lean();
         const collections = await Promise.all(rows.map(async row => withCollectionImages(await attachProductCounts(activeCollection(row)))));
@@ -298,6 +307,7 @@ const createCollection = async (req, res, next) => {
         const payload = collectionPayload(req.body || {});
         const created = await withTaxonomyWrite(async session => {
             await assertCollectionSlugsAvailable(payload, null, session);
+            await attachAdminMedia("COLLECTION", null, payload, session);
             return new Collection(payload).save({ session });
         });
         const [withCount] = await attachAdminProductCounts([created.toObject()]);
@@ -312,19 +322,23 @@ const updateCollection = async (req, res, next) => {
     try {
         const identifier = String(req.params.id || "").trim();
         const collectionDoc = await withTaxonomyWrite(async session => {
-            const doc = await Collection.findOne(collectionRootLookup(identifier)).session(session);
+            const doc = await Collection.findOne({ ...collectionRootLookup(identifier), homepageKey: { $exists: false } }).session(session);
             if (!doc) throw httpError("Collection not found", 404);
-            const payload = collectionPayload(req.body || {}, doc.toObject());
+            const previousMedia = doc.toObject();
+            const payload = collectionPayload(req.body || {}, previousMedia);
             const retainedIds = new Set(payload.subCollections.map(item => String(item._id)));
             const removedIds = doc.subCollections.filter(item => !retainedIds.has(String(item._id))).map(item => item._id);
             if (removedIds.length && await Product.exists({ assignedCollections: { $in: removedIds } }).session(session)) {
-                throw httpError("Referenced subcollections cannot be removed", 409);
+                throw httpError("Referenced subcollections cannot be removed", 409, "SUBCOLLECTION_IN_USE");
             }
             await assertCollectionSlugsAvailable(payload, doc._id, session);
+            await attachAdminMedia("COLLECTION", previousMedia, payload, session);
+            await enqueueReplacedMedia("COLLECTION", previousMedia, payload, session);
             doc.set(payload);
             return doc.save({ session });
         });
-        const [withCount] = await attachAdminProductCounts([collectionDoc.toObject()]);
+        const savedObj = collectionDoc.toObject();
+        const [withCount] = await attachAdminProductCounts([savedObj]);
         const collection = await withCollectionImages(withCount, signCommittedTaxonomyImage);
         return res.json({ success: true, collection, data: collection });
     } catch (error) {
@@ -336,7 +350,7 @@ const deleteCollection = async (req, res, next) => {
     try {
         const identifier = String(req.params.id || "").trim();
         await withTaxonomyWrite(async session => {
-            const collection = await Collection.findOne(collectionRootLookup(identifier)).session(session);
+            const collection = await Collection.findOne({ ...collectionRootLookup(identifier), homepageKey: { $exists: false } }).session(session);
             if (!collection) throw httpError("Collection not found", 404);
             const referenced = await Product.exists({ assignedCollections: {
                 $in: [collection._id, ...collection.subCollections.map(item => item._id)]
@@ -344,9 +358,71 @@ const deleteCollection = async (req, res, next) => {
             if (referenced) {
                 throw httpError("Collection cannot be deleted while products reference it", 409, "COLLECTION_IN_USE");
             }
+            await enqueueReplacedMedia("COLLECTION", collection, null, session);
             await collection.deleteOne({ session });
         });
         return res.json({ success: true, message: "Collection deleted successfully" });
+    } catch (error) {
+        return next(error);
+    }
+};
+
+// PUT /api/collections/:id/products — replace product membership for one
+// collection or embedded subcollection in a single bounded transaction.
+const setCollectionProducts = async (req, res, next) => {
+    try {
+        const targetId = new mongoose.Types.ObjectId(req.params.id);
+        const rawIds = req.body?.productIds;
+        if (!Array.isArray(rawIds) || rawIds.length > 3000) {
+            throw httpError("productIds must be an array with no more than 3000 items");
+        }
+        if (rawIds.some(id => typeof id !== "string" || !mongoose.isValidObjectId(id))) {
+            throw httpError("Every product ID must be a valid ObjectId");
+        }
+        const productIds = rawIds.map(id => new mongoose.Types.ObjectId(id));
+        if (new Set(productIds.map(String)).size !== productIds.length) {
+            throw httpError("Duplicate product IDs are not allowed");
+        }
+
+        const result = await withTaxonomyWrite(async session => {
+            const target = await Collection.findOne({
+                $or: [{ _id: targetId }, { "subCollections._id": targetId }],
+                homepageKey: { $exists: false }
+            }).select("_id subCollections._id").session(session).lean();
+            if (!target) throw httpError("Collection or subcollection not found", 404);
+
+            if (productIds.length) {
+                const validCount = await Product.countDocuments({
+                    _id: { $in: productIds }, isDeleted: false
+                }).session(session);
+                if (validCount !== productIds.length) {
+                    throw httpError("One or more selected products do not exist or are deleted", 409, "PRODUCT_SELECTION_CHANGED");
+                }
+            }
+
+            const updatedAt = new Date();
+            const removed = await Product.updateMany({
+                isDeleted: false,
+                assignedCollections: targetId,
+                ...(productIds.length ? { _id: { $nin: productIds } } : {})
+            }, {
+                $pull: { assignedCollections: targetId },
+                $inc: { version: 1 },
+                $set: { updatedAt }
+            }, { session });
+            const added = productIds.length ? await Product.updateMany({
+                    _id: { $in: productIds },
+                    isDeleted: false,
+                    assignedCollections: { $ne: targetId }
+                }, {
+                    $addToSet: { assignedCollections: targetId },
+                    $inc: { version: 1 },
+                    $set: { updatedAt }
+                }, { session }) : { modifiedCount: 0 };
+            return { assignedCount: productIds.length, changedCount: removed.modifiedCount + added.modifiedCount };
+        });
+
+        return res.json({ success: true, ...result, data: result });
     } catch (error) {
         return next(error);
     }
@@ -359,5 +435,6 @@ module.exports = {
     getAdminCollectionById,
     createCollection,
     updateCollection,
-    deleteCollection
+    deleteCollection,
+    setCollectionProducts
 };

@@ -38,7 +38,7 @@ test("inventory audit schema enforces idempotency, immutable stock values, and h
     const id = "2ebf206d-c8ca-4bc6-8862-a3fef02e39a1";
     const row = new InventoryAdjustment({
         _id: id, productId: new mongoose.Types.ObjectId(), variantId: new mongoose.Types.ObjectId(),
-        productCode: "KB-P000001", productTitle: "Neem Oil", variantSku: "NO-1", variantLabel: "1 L",
+        productTitle: "Neem Oil", variantSku: "NO-1", variantLabel: "1 L",
         delta: 5, previousStock: 2, newStock: 7, reason: "Stock received", adminId: new mongoose.Types.ObjectId().toString()
     });
     await row.validate();
@@ -51,6 +51,7 @@ test("inventory audit schema enforces idempotency, immutable stock values, and h
 test("admin stock and featured routes enforce administrator middleware before handlers", () => {
     for (const [path, method] of [
         ["/admin", "get"], ["/admin/:id", "get"], ["/admin/:id/featured", "patch"],
+        ["/admin/:id/restore", "patch"],
         ["/admin/featured-layout", "get"], ["/admin/featured-layout", "put"],
         ["/admin/:id/variants/:variantId/stock-adjustments", "post"],
         ["/admin/:id/variants/:variantId/stock-adjustments", "get"]

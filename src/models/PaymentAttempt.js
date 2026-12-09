@@ -24,4 +24,5 @@ const PaymentAttemptSchema = new mongoose.Schema({
 PaymentAttemptSchema.index({ customerId: 1, idempotencyKey: 1 }, { unique: true });
 PaymentAttemptSchema.index({ providerOrderId: 1 }, { unique: true, partialFilterExpression: { providerOrderId: { $type: "string" } } });
 
-module.exports = mongoose.model("PaymentAttempt", PaymentAttemptSchema, "payment_attempts");
+require("./operationalRecord")(PaymentAttemptSchema, "payment_attempt", "payments");
+module.exports = mongoose.model("PaymentAttempt", PaymentAttemptSchema);

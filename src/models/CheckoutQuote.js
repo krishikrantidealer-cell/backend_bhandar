@@ -24,6 +24,7 @@ const QuoteAddressSchema = new mongoose.Schema({
 const CheckoutQuoteSchema = new mongoose.Schema({
     quoteId: { type: String, required: true, unique: true, index: true, maxlength: 64 },
     customerId: { type: String, required: true, index: true, maxlength: 64 },
+    checkoutMode: { type: String, enum: ["CART", "BUY_NOW"], default: "CART", maxlength: 16 },
     items: { type: [QuoteItemSchema], required: true, validate: value => Array.isArray(value) && value.length > 0 },
     itemsHash: { type: String, required: true, maxlength: 64 },
     shippingAddress: { type: QuoteAddressSchema, required: true },
@@ -66,4 +67,5 @@ const CheckoutQuoteSchema = new mongoose.Schema({
     usedAt: { type: Date, default: null },
 }, { timestamps: true, versionKey: "version", strict: "throw" });
 
-module.exports = mongoose.model("CheckoutQuote", CheckoutQuoteSchema, "checkout_quotes");
+require("./operationalRecord")(CheckoutQuoteSchema, "checkout_quote", "payments");
+module.exports = mongoose.model("CheckoutQuote", CheckoutQuoteSchema);

@@ -2,12 +2,19 @@ const mongoose = require("mongoose");
 const Category = require("../models/Category");
 const Product = require("../models/Product");
 const { canonicalTaxonomyImage, signTaxonomyImage, signCommittedTaxonomyImage } = require("../config/gcs");
+const logger = require("../config/logger");
 const withTaxonomyWrite = require("../services/taxonomyWrite");
+const { attachAdminMedia, enqueueCategoryMediaCleanup, cleanupAdminMediaBatch } = require("../services/adminMediaLifecycle");
+
+async function attemptQueuedCategoryMediaCleanup() {
+    try { await cleanupAdminMediaBatch(); }
+    catch (error) { logger.error("category.media_cleanup_immediate_attempt_failed", { errorName: error?.name }); }
+}
 
 const withCategoryImages = async (category, sign = signTaxonomyImage) => ({
     ...category,
     bannerImage: await sign(category.bannerImage),
-    iconImage: await sign(category.iconImage),
+    mainImage: await sign(category.mainImage),
     ...(category.cataloguePdf ? { cataloguePdf: await sign(category.cataloguePdf) } : {})
 });
 
@@ -64,12 +71,12 @@ const normalizeSubCategories = (value, existing = []) => {
 };
 
 const categoryPayload = (input, existing = null) => {
-    const allowed = ["name", "slug", "description", "displayOrder", "isActive", "bannerTitle", "bannerImage", "iconImage", "cataloguePdf", "subCategories"];
+    const allowed = ["name", "slug", "description", "displayOrder", "isActive", "bannerTitle", "bannerImage", "mainImage", "cataloguePdf", "subCategories"];
     if (existing) allowed.push("version");
     if (Object.keys(input).some(key => !allowed.includes(key))) throw httpError("Unsupported category field");
     if (input.version !== undefined) {
         if (!Number.isSafeInteger(input.version) || input.version < 0) throw httpError("Invalid category version");
-        if (input.version !== (existing?.version ?? 0)) throw httpError("Category has changed. Refresh before saving.", 409);
+        if (input.version !== (existing?.version ?? 0)) throw httpError("Category has changed. Refresh before saving.", 409, "CATEGORY_VERSION_CONFLICT");
     }
     if (input.isActive !== undefined && typeof input.isActive !== "boolean") throw httpError("isActive must be boolean");
     const name = String(input.name ?? existing?.name ?? "").trim();
@@ -82,8 +89,8 @@ const categoryPayload = (input, existing = null) => {
         displayOrder: toNonNegativeInteger(input.displayOrder, existing?.displayOrder ?? 0),
         isActive: input.isActive === undefined ? (existing?.isActive ?? true) : Boolean(input.isActive),
         bannerTitle: String(input.bannerTitle ?? existing?.bannerTitle ?? name).trim(),
+        mainImage: canonicalTaxonomyImage(String(input.mainImage ?? existing?.mainImage ?? "").trim()),
         bannerImage: canonicalTaxonomyImage(String(input.bannerImage ?? existing?.bannerImage ?? "").trim()),
-        iconImage: canonicalTaxonomyImage(String(input.iconImage ?? existing?.iconImage ?? "").trim()),
         cataloguePdf: canonicalTaxonomyImage(String(input.cataloguePdf ?? existing?.cataloguePdf ?? "").trim()),
         subCategories: normalizeSubCategories(input.subCategories, existing?.subCategories || [])
     };
@@ -114,10 +121,10 @@ const publicSubCategory = ({ _id, name, slug, displayOrder, isActive }) => ({
 
 const publicCategory = ({
     _id, name, slug, description, displayOrder, isActive, bannerTitle, bannerImage,
-    iconImage, createdAt, updatedAt, version, subCategories
+    mainImage, createdAt, updatedAt, version, subCategories
 }) => ({
     _id, name, slug, description, displayOrder, isActive, bannerTitle, bannerImage,
-    iconImage, createdAt, updatedAt, version,
+    mainImage, createdAt, updatedAt, version,
     subCategories: (subCategories || [])
         .filter(item => item.isActive)
         .sort((left, right) => left.displayOrder - right.displayOrder || left.name.localeCompare(right.name))
@@ -254,6 +261,7 @@ const createCategory = async (req, res, next) => {
         const payload = categoryPayload(req.body || {});
         const created = await withTaxonomyWrite(async session => {
             await assertCategorySlugsAvailable(payload, null, session);
+            await attachAdminMedia("CATEGORY", null, payload, session);
             return new Category(payload).save({ session });
         });
         const [withCount] = await attachAdminCategoryCounts([created.toObject()]);
@@ -267,20 +275,27 @@ const createCategory = async (req, res, next) => {
 const updateCategory = async (req, res, next) => {
     try {
         const identifier = String(req.params.id || "").trim();
+        let previousMedia = null;
+        let queuedMediaCount = 0;
         const categoryDoc = await withTaxonomyWrite(async session => {
             const doc = await Category.findOne(categoryRootLookup(identifier)).session(session);
             if (!doc) throw httpError("Category not found", 404);
-            const payload = categoryPayload(req.body || {}, doc.toObject());
+            previousMedia = doc.toObject();
+            const payload = categoryPayload(req.body || {}, previousMedia);
             const retainedIds = new Set(payload.subCategories.map(item => String(item._id)));
             const removedIds = doc.subCategories.filter(item => !retainedIds.has(String(item._id))).map(item => item._id);
             if (removedIds.length && await Product.exists({ categoryId: { $in: removedIds } }).session(session)) {
-                throw httpError("Referenced subcategories cannot be removed", 409);
+                throw httpError("Referenced subcategories cannot be removed", 409, "SUBCATEGORY_IN_USE");
             }
             await assertCategorySlugsAvailable(payload, doc._id, session);
+            await attachAdminMedia("CATEGORY", previousMedia, payload, session);
+            queuedMediaCount = await enqueueCategoryMediaCleanup(previousMedia, payload, session);
             doc.set(payload);
             return doc.save({ session });
         });
-        const [withCount] = await attachAdminCategoryCounts([categoryDoc.toObject()]);
+        const savedObj = categoryDoc.toObject();
+        if (queuedMediaCount) await attemptQueuedCategoryMediaCleanup();
+        const [withCount] = await attachAdminCategoryCounts([savedObj]);
         const category = await withCategoryImages(withCount, signCommittedTaxonomyImage);
         return res.json({ success: true, category, data: category });
     } catch (error) {
@@ -291,6 +306,8 @@ const updateCategory = async (req, res, next) => {
 const deleteCategory = async (req, res, next) => {
     try {
         const identifier = String(req.params.id || "").trim();
+        let deletedMedia = null;
+        let queuedMediaCount = 0;
         await withTaxonomyWrite(async session => {
             const category = await Category.findOne(categoryRootLookup(identifier)).session(session);
             if (!category) throw httpError("Category not found", 404);
@@ -298,8 +315,11 @@ const deleteCategory = async (req, res, next) => {
             if (await Product.exists({ categoryId: { $in: categoryIds } }).session(session)) {
                 throw httpError("Category cannot be deleted while products reference it", 409, "CATEGORY_IN_USE");
             }
+            deletedMedia = category.toObject();
+            queuedMediaCount = await enqueueCategoryMediaCleanup(deletedMedia, null, session);
             await category.deleteOne({ session });
         });
+        if (queuedMediaCount) await attemptQueuedCategoryMediaCleanup();
         return res.json({ success: true, message: "Category deleted successfully" });
     } catch (error) {
         return next(error);

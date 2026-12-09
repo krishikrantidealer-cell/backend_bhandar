@@ -1,10 +1,12 @@
 const express = require("express");
 const router = express.Router();
 const multer = require("multer");
+const mongoose = require("mongoose");
 const {
     uploadToGCS, deleteFromGCS, getReviewMediaReadUrl, deleteReviewMediaIfOwned, signCatalogImage,
     MAX_REVIEW_BYTES, MAX_REVIEW_IMAGE_BYTES, MAX_REVIEW_VIDEO_BYTES
 } = require("../config/gcs");
+const { encodeAdminImages, stageAdminAsset, stageBannerImages, normalizePlacement } = require("../services/adminImageUpload");
 const { authMiddleware, adminMiddleware } = require("../middleware/auth");
 const { adminWriteRateLimiter } = require("../middleware/rateLimiter");
 const Review = require("../models/Review");
@@ -14,14 +16,17 @@ const sharp = require("sharp");
 
 const MAX_GENERIC_BYTES = 8 * 1024 * 1024;
 const MAX_CATALOGUE_PDF_BYTES = 10 * 1024 * 1024;
-const ADMIN_IMAGE_FOLDERS = new Set(["products", "categories", "collections", "crops", "banners", "blogs", "strip_banners", "storefront"]);
+const ADMIN_IMAGE_FOLDERS = new Set(["products", "categories", "collections", "crops", "banners", "blogs", "blogs_main_image", "strip_banners", "storefront"]);
 const TAXONOMY_IMAGE_PREFIXES = new Map([
-    ["category-banner", "categories/banner"],
-    ["category-icon", "categories/icon"],
-    ["collection-banner", "collections/banner"],
-    ["collection-strip", "collections/strip"],
+    ["category-banner", "categories/categories_banners"],
+    ["category-main", "categories/categories_main"],
+    ["category-icon", "categories/categories_main"],
+    ["collection-banner", "collections/collections_mainImage"],
+    ["collection-main", "collections/collections_mainImage"],
+    ["collection-strip", "collections/collections_banners"],
     ["subcollection-image", "collections/subcollection"]
 ]);
+const compactTaxonomySlots = new Set(["category-main", "category-icon", "collection-main", "subcollection-image"]);
 
 const boundedMemoryStorage = {
     _handleFile(req, file, callback) {
@@ -80,6 +85,7 @@ const parseUpload = upload.fields([
 
 router.delete("/reviews", authMiddleware, async (req, res, next) => {
     try {
+        if (req.user.role !== "customer") return res.status(403).json({ success: false, message: "Review media removal requires a customer account" });
         const { images = [], video = "" } = req.body || {};
         if (!Array.isArray(images) || images.length > 5 || (video && typeof video !== "string") || images.length + (video ? 1 : 0) > 6) return res.status(400).json({ success: false, message: "Invalid review media cleanup request" });
         const urls = [...images, ...(video ? [video] : [])];
@@ -90,16 +96,18 @@ router.delete("/reviews", authMiddleware, async (req, res, next) => {
         const ownership = await Promise.all(urls.map((url) => deleteReviewMediaIfOwned(url, req.user.id, true)));
         if (ownership.some((result) => !result)) return res.status(403).json({ success: false, message: "Review media does not belong to this customer" });
         const destinations = ownership.filter((destination) => destination !== "__already_deleted__");
-        const registered = await ReviewMediaAsset.find({ objectName: { $in: destinations }, customerId: String(req.user.id) }).select("objectName status").lean();
-        if (registered.some((asset) => asset.status !== "STAGED")) return res.status(409).json({ success: false, message: "Review media is currently being submitted or is already attached" });
-        const queued = await ReviewMediaAsset.updateMany({ objectName: { $in: registered.map((asset) => asset.objectName) }, customerId: String(req.user.id), status: "STAGED" }, {
-            $set: { status: "CLEANUP_PENDING", nextAttemptAt: new Date() }, $unset: { expiresAt: "" }
-        });
-        if (queued.modifiedCount !== registered.length) {
-            await ReviewMediaAsset.updateMany({ objectName: { $in: registered.map((asset) => asset.objectName) }, customerId: String(req.user.id), status: "CLEANUP_PENDING" }, {
-                $set: { status: "STAGED" }, $unset: { nextAttemptAt: "" }
+        if (new Set(destinations).size !== destinations.length) return res.status(400).json({ success: false, message: "Review media must be unique" });
+        if (destinations.length) {
+            const conflict = () => Object.assign(new Error("Review media is currently being submitted or is already attached"), { status: 409 });
+            await mongoose.connection.transaction(async session => {
+                const match = { objectName: { $in: destinations }, customerId: String(req.user.id) };
+                const registered = await ReviewMediaAsset.find(match).session(session).select("status").lean();
+                if (registered.some(asset => asset.status !== "STAGED")) throw conflict();
+                const queued = await ReviewMediaAsset.updateMany({ ...match, status: "STAGED" }, {
+                    $set: { status: "CLEANUP_PENDING", nextAttemptAt: new Date() }, $unset: { expiresAt: "" }
+                }, { session });
+                if (queued.modifiedCount !== registered.length) throw conflict();
             });
-            return res.status(409).json({ success: false, message: "Review media is currently being submitted" });
         }
         try {
             await Promise.all(destinations.map((destination) => deleteFromGCS(destination)));
@@ -164,12 +172,13 @@ const handleUpload = async (req, res, next) => {
                 return res.status(413).json({ success: false, message: "Product images may be up to 8 MB" });
             }
             const processor = sharp(original, { limitInputPixels: 20_000_000, failOn: "error" });
-            let mid, low;
+            let mid, low, originalWidth;
             try {
-                const { width, height } = await processor.metadata();
+                const { width, height, orientation } = await processor.metadata();
                 if (!width || !height || Math.max(width, height) > 10000) throw new Error("Invalid dimensions");
+                originalWidth = orientation >= 5 && orientation <= 8 ? height : width;
                 const resize = (size, quality) => processor.clone().rotate()
-                    .resize(size, size, { fit: "inside", withoutEnlargement: true }).webp({ quality }).toBuffer();
+                    .resize(size, size, { fit: "inside", withoutEnlargement: true }).webp({ quality }).toBuffer({ resolveWithObject: true });
                 [mid, low] = await Promise.all([resize(1200, 82), resize(400, 65)]);
             } catch {
                 return res.status(400).json({ success: false, message: "Invalid product image or dimensions" });
@@ -177,20 +186,34 @@ const handleUpload = async (req, res, next) => {
             const productImage = {};
             const previews = {};
             const imageId = require("node:crypto").randomUUID();
-            for (const [field, bytes, type] of [
-                ["originalObjectName", original, catalogImageType],
-                ["midObjectName", mid, "image/webp"],
-                ["lowObjectName", low, "image/webp"],
+            for (const [field, bytes, type, imageWidth] of [
+                ["originalObjectName", original, catalogImageType, originalWidth],
+                ["midObjectName", mid.data, "image/webp", mid.info.width],
+                ["lowObjectName", low.data, "image/webp", low.info.width],
             ]) {
                 const size = field.replace("ObjectName", "");
                 const key = `products/${imageId}-${size}.${type.split("/")[1]}`;
-                productImage[field] = await uploadToGCS(bytes, key, type, { signedCatalogRead: true });
+                productImage[field] = await uploadToGCS(bytes, key, type, { signedCatalogRead: true, imageWidth });
                 uploadedDestinations.push(key);
                 previews[field] = await signCatalogImage(productImage[field]);
             }
             const url = previews.originalObjectName;
             return res.status(201).json({ success: true, productImage, previews, url, imageUrl: url,
                 fileUrl: url, location: url, images: [url], video: "", media: { images: [url], video: "" } });
+        }
+
+        if (!isReviewUpload) {
+            const [bytes] = await encodeAdminImages(images[0].buffer, [req.adminImageSize || 1600]);
+            const destination = `${folder}/${require("node:crypto").randomUUID()}.webp`;
+            const prefix = folder.split("/")[0];
+            const mediaType = prefix === "categories" ? "CATEGORY" : prefix === "collections" ? "COLLECTION"
+                : ["blogs", "blogs_main_image"].includes(prefix) ? "BLOG" : null;
+            const asset = mediaType ? await stageAdminAsset(mediaType, bytes, destination) : null;
+            const objectUrl = asset?.objectUrl || await uploadToGCS(bytes, destination, "image/webp", { signedCatalogRead: true });
+            if (!asset) uploadedDestinations.push(destination);
+            const url = asset?.url || await signCatalogImage(objectUrl);
+            return res.status(201).json({ success: true, objectUrl, url, imageUrl: url, fileUrl: url,
+                location: url, images: [url], video: "", media: { images: [url], video: "" } });
         }
 
         const imageUrls = [];
@@ -205,17 +228,14 @@ const handleUpload = async (req, res, next) => {
             } catch {
                 throw Object.assign(new Error("Uploaded image is invalid or corrupted"), { status: 400, code: "INVALID_IMAGE" });
             }
-            if (isReviewUpload && buffer.length > MAX_REVIEW_IMAGE_BYTES) {
+            if (buffer.length > MAX_REVIEW_IMAGE_BYTES) {
                 throw Object.assign(new Error("Processed review images may be up to 5 MB each"), { status: 413 });
             }
-            const destination = `${isReviewUpload ? "reviews/pending" : folder}/${require("node:crypto").randomUUID()}.webp`;
-            const url = await uploadToGCS(buffer, destination, "image/webp", isReviewUpload
-                ? { customerId: req.user.id, privateRead: true }
-                : { signedCatalogRead: true });
+            const destination = `reviews/pending/${require("node:crypto").randomUUID()}.webp`;
+            const url = await uploadToGCS(buffer, destination, "image/webp", { customerId: req.user.id, privateRead: true });
             uploadedDestinations.push(destination);
-            if (isReviewUpload) await registerStagedMedia({ objectName: destination, customerId: req.user.id, contentType: "image/webp", size: buffer.length });
-            imageUrls.push(isReviewUpload ? await getReviewMediaReadUrl(url)
-                : await signCatalogImage(url));
+            await registerStagedMedia({ objectName: destination, customerId: req.user.id, contentType: "image/webp", size: buffer.length });
+            imageUrls.push(await getReviewMediaReadUrl(url));
         }
 
         let videoUrl = "";
@@ -240,6 +260,28 @@ const handleUpload = async (req, res, next) => {
     }
 };
 
+router.post("/banner", authMiddleware, adminMiddleware, adminWriteRateLimiter,
+    (req, res, next) => parseUpload(req, res, err => {
+        if (err) {
+            err.status = err.code === "LIMIT_FILE_SIZE" ? 413 : 400;
+            return next(err);
+        }
+        return next();
+    }),
+    async (req, res, next) => {
+        const files = [...(req.files?.file || []), ...(req.files?.image || [])];
+        const file = files[0];
+        if (!file || files.length !== 1) return res.status(400).json({ success: false, message: "Upload one banner image" });
+        if (!["image/jpeg", "image/png", "image/webp"].some(type => hasImageSignature(file.buffer, type))) {
+            return res.status(400).json({ success: false, message: "Invalid banner image file" });
+        }
+        const placement = normalizePlacement(req.body?.placement || req.body?.type || "HOME");
+        try {
+            if (req.files?.reviewImage || req.files?.video) return res.status(400).json({ success: false, message: "Upload one banner image" });
+            return res.status(201).json({ success: true, ...await stageBannerImages(file.buffer, placement) });
+        } catch (error) { return next(error); }
+    });
+
 router.post("/taxonomy/category-catalogue", authMiddleware, adminMiddleware, adminWriteRateLimiter,
     multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_CATALOGUE_PDF_BYTES, files: 1, fields: 0 } }).single("file"),
     async (req, res, next) => {
@@ -248,16 +290,10 @@ router.post("/taxonomy/category-catalogue", authMiddleware, adminMiddleware, adm
             !/%%EOF\s*$/.test(bytes.subarray(-1024).toString("latin1"))) {
             return res.status(400).json({ success: false, message: "Upload a valid PDF catalogue" });
         }
-        const key = `categories/catalogue/${require("node:crypto").randomUUID()}.pdf`;
-        let objectUrl;
+        const key = `categories/categories_cataloguePdf/${require("node:crypto").randomUUID()}.pdf`;
         try {
-            objectUrl = await uploadToGCS(bytes, key, "application/pdf", { signedCatalogRead: true });
-            const url = await signCatalogImage(objectUrl);
-            return res.status(201).json({ success: true, url, objectUrl });
-        } catch (error) {
-            if (objectUrl) await Promise.allSettled([deleteFromGCS(key)]);
-            return next(error);
-        }
+            return res.status(201).json({ success: true, ...await stageAdminAsset("CATEGORY", bytes, key, "application/pdf") });
+        } catch (error) { return next(error); }
     });
 
 router.post("/taxonomy/:slot", authMiddleware, adminMiddleware, adminWriteRateLimiter,
@@ -266,6 +302,7 @@ router.post("/taxonomy/:slot", authMiddleware, adminMiddleware, adminWriteRateLi
         if (!req.taxonomyImagePrefix) {
             return res.status(404).json({ success: false, message: "Unknown catalog image slot" });
         }
+        req.adminImageSize = compactTaxonomySlots.has(req.params.slot) ? 800 : 1600;
         return next();
     }, parseImageRequest, handleUpload);
 

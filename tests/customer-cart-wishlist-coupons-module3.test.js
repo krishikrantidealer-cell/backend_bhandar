@@ -7,8 +7,8 @@ const bcrypt = require("bcryptjs");
 
 test("Module 3: Cart, Wishlist, Coupons, Migration, Idempotency Retention and Isolation", async (t) => {
     const run = randomUUID().replaceAll("-", "");
-    const database = `kb_verify_m3_${run}`;
-    const prefix = `${database}:`;
+    const { database, connectTestDatabase, releaseTestDatabase } = require("./test-database");
+    const prefix = `${database}:${run}:`;
     const trackedKeys = new Set();
 
     const envBackup = {
@@ -25,7 +25,7 @@ test("Module 3: Cart, Wishlist, Coupons, Migration, Idempotency Retention and Is
     process.env.REDIS_KEY_HMAC_SECRET = randomBytes(32).toString("hex");
     process.env.CART_RECEIPT_RETENTION_HOURS = "24";
 
-    await mongoose.connect(process.env.MONGODB_URI || process.env.MONGO_URI, { dbName: database, serverSelectionTimeoutMS: 15000 });
+    await connectTestDatabase();
     const redisConfig = require("../src/config/redis");
     const rawRedis = await redisConfig.getRedisClient();
     const originalGetRedisClient = redisConfig.getRedisClient;
@@ -85,10 +85,7 @@ test("Module 3: Cart, Wishlist, Coupons, Migration, Idempotency Retention and Is
             if (trackedKeys.size) await rawRedis.del([...trackedKeys]);
             await rawRedis.quit();
         }
-        if (mongoose.connection.readyState === 1 && mongoose.connection.name === database) {
-            await mongoose.connection.dropDatabase();
-        }
-        await mongoose.disconnect();
+        await releaseTestDatabase();
     });
 
     async function http(method, path, body, token, headers = {}) {

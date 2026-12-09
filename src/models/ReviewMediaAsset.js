@@ -17,7 +17,12 @@ const ReviewMediaAssetSchema = new mongoose.Schema({
 
 ReviewMediaAssetSchema.index({ status: 1, expiresAt: 1 });
 ReviewMediaAssetSchema.index({ status: 1, nextAttemptAt: 1, leaseUntil: 1 });
-// Only successful cleanup sets deleteAfter, so the TTL index never discards pending work.
-ReviewMediaAssetSchema.index({ deleteAfter: 1 }, { expireAfterSeconds: 0 });
+// Match the deployed index options. Only CLEANED records receive deleteAfter,
+// and the partial filter protects pending cleanup jobs from TTL deletion.
+ReviewMediaAssetSchema.index({ deleteAfter: 1 }, {
+    expireAfterSeconds: 0,
+    partialFilterExpression: { status: "CLEANED" },
+});
 
-module.exports = mongoose.model("ReviewMediaAsset", ReviewMediaAssetSchema, "review_media_assets");
+require("./operationalRecord")(ReviewMediaAssetSchema, "review_media_asset", "counters");
+module.exports = mongoose.model("ReviewMediaAsset", ReviewMediaAssetSchema);

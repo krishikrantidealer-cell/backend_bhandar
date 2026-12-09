@@ -18,6 +18,7 @@ const {
     getCustomerById,
     updateCustomer,
     updateCustomerStatus,
+    permanentlyDeleteCustomer,
     updateCustomerNote,
     addCustomerAddress,
     updateCustomerAddress,
@@ -103,7 +104,7 @@ router.get("/", authMiddleware, adminMiddleware, validateRequest({ query: {
     page: { type: "integer", min: 1, max: 1000000 },
     limit: { type: "integer", min: 1, max: 100 },
     search: { type: "string", maxLength: 200 },
-    accountStatus: { type: "string", pattern: /^(ACTIVE|BLOCKED|SUSPENDED|DELETED)$/i },
+    accountStatus: { type: "string", pattern: /^(ACTIVE|BLOCKED|SUSPENDED)$/i },
     isPhoneVerified: { type: "string", pattern: /^(true|false)$/i },
 } }), getAllCustomers);
 
@@ -114,8 +115,20 @@ router.get("/:id/orders", authMiddleware, adminMiddleware, validateCustomerId, v
 
 // PATCH /api/customers/:id/status — admin-only account status update
 router.patch("/:id/status", authMiddleware, adminMiddleware, validateCustomerId, adminWriteRateLimiter, validateRequest({ body: {
-    accountStatus: { type: "string", required: true, enum: ["ACTIVE", "BLOCKED", "SUSPENDED", "DELETED"] },
+    accountStatus: { type: "string", required: true, enum: ["ACTIVE", "BLOCKED", "SUSPENDED"] },
 } }), updateCustomerStatus);
+
+router.delete("/:id", authMiddleware, adminMiddleware, validateCustomerId, adminWriteRateLimiter, (req, res, next) => {
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)
+        || Object.keys(req.body).length !== 1 || req.body.confirmation !== "DELETE") {
+        const error = new Error("Request validation failed");
+        error.status = 400;
+        error.code = "REQUEST_VALIDATION";
+        error.validationIssues = ["body must contain only confirmation: DELETE"];
+        return next(error);
+    }
+    return next();
+}, permanentlyDeleteCustomer);
 
 // PATCH /api/customers/:id/note — admin-only internal note update
 router.patch("/:id/note", authMiddleware, adminMiddleware, validateCustomerId, adminWriteRateLimiter, validateRequest({ body: {
