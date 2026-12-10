@@ -36,7 +36,7 @@ const selfOrAdmin = (req, res, next) => {
 const profileFields = {
     firstName: { type: "string", maxLength: 255 },
     lastName: { type: "string", maxLength: 255 },
-    email: { type: "string", maxLength: 254, pattern: /^(?:|[^\s@]+@[^\s@]+\.[^\s@]+)$/ },
+    email: { type: "string", maxLength: 254, pattern: /^(?:[^\s@]+@[^\s@]+\.[^\s@]+)?$/ },
     preferredLanguage: { type: "string", enum: ["en", "hi"] },
     addresses: { type: "array", maxItems: MAX_SAVED_ADDRESSES },
 };

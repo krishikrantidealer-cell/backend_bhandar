@@ -44,8 +44,8 @@ const getAllCoupons = async (req, res, next) => {
     try {
         const page = Number(req.query.page || 1), limit = Number(req.query.limit || 20);
         const filter = availableCouponFilter();
-        if (req.query.status && req.query.status.toUpperCase() !== "ACTIVE") filter._id = { $in: [] };
-        if (req.query.search) filter.$text = { $search: req.query.search };
+        if (typeof req.query.status === "string" && req.query.status.toUpperCase() !== "ACTIVE") filter._id = { $in: [] };
+        if (typeof req.query.search === "string" && req.query.search.trim()) filter.$text = { $search: req.query.search.trim() };
         const [data, total] = await Promise.all([Coupon.find(filter).select(publicFields).sort({ createdAt: -1, _id: 1 }).skip((page - 1) * limit).limit(limit).lean(), Coupon.countDocuments(filter)]);
         return res.json({ success: true, count: data.length, coupons: data, data, total, page, pages: Math.ceil(total / limit) });
     } catch (error) { return next(error); }

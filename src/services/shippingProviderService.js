@@ -337,7 +337,7 @@ async function scheduleShipmentPickup({ provider, providerShipmentId }, env = pr
     return {
         pickupStatus: "SCHEDULED",
         pickupScheduledAt: new Date(),
-        rawStatus: resp?.response?.data || resp?.pickup_status ? "PICKUP SCHEDULED" : "PICKUP SCHEDULED",
+        rawStatus: "PICKUP SCHEDULED",
     };
 }
 

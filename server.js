@@ -68,8 +68,8 @@ const start = async () => {
                 runCleanup("review_media_worker", stopReviewMediaCleanupWorker),
                 runCleanup("admin_media_worker", stopAdminMediaCleanupWorker),
             ];
-            runCleanup("public_storefront_socket", closePublicSocket);
-            runCleanup("admin_session_socket", closeAdminSocket);
+            void runCleanup("public_storefront_socket", closePublicSocket);
+            void runCleanup("admin_session_socket", closeAdminSocket);
 
             const httpCloseTask = new Promise((resolve) => {
                 const close = (error) => {
