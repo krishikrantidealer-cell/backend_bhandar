@@ -1352,8 +1352,8 @@ function derivedOrderStatus(order) {
 }
 
 function findFulfillment(order, itemOrderIds) {
-    const target = [...itemOrderIds].sort().join("|");
-    return (order.fulfillments || []).find(entry => [...entry.itemOrderIds].sort().join("|") === target);
+    const target = [...itemOrderIds].sort((a, b) => String(a).localeCompare(String(b))).join("|");
+    return (order.fulfillments || []).find(entry => [...entry.itemOrderIds].sort((a, b) => String(a).localeCompare(String(b))).join("|") === target);
 }
 
 function shipmentFor(itemOrderIds, value, now) {
@@ -1552,13 +1552,13 @@ const refundOrderItems = async (req, res, next) => {
             const deduction = calculateCancellationDeduction(grossEligiblePaise, reasonCode, policy);
             const netRefundPaise = Math.max(0, grossEligiblePaise - deduction.totalDeductionPaise);
             const paymentId = current.payment.transactions.find(tx => tx.type === "ADVANCE_CAPTURE" && tx.status === "captured")?.providerPaymentId || null;
-            const refundId = crypto.createHash("sha256").update(`admin_refund:${current._id}:${[...ids].sort().join("|")}`).digest("hex").slice(0, 36);
+            const refundId = crypto.createHash("sha256").update(`admin_refund:${current._id}:${[...ids].sort((a, b) => String(a).localeCompare(String(b))).join("|")}`).digest("hex").slice(0, 36);
             const refundLedgerId = `MREF-${crypto.randomUUID()}`;
             const now = new Date();
 
             const [ledger] = await ManualRefundLedger.create([{
                 refundLedgerId,
-                idempotencyKey: `admin_refund:${current._id}:${[...ids].sort().join("|")}`,
+                idempotencyKey: `admin_refund:${current._id}:${[...ids].sort((a, b) => String(a).localeCompare(String(b))).join("|")}`,
                 orderId: current._id,
                 orderNumber: current.orderNumber,
                 customerId: String(current.customerId),

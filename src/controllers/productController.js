@@ -67,8 +67,12 @@ async function saveFeaturedLayout(req, res, next) {
 
 const visible = { status: "ACTIVE", isDeleted: false };
 const escapeRegex = value => String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const identifier = value => mongoose.Types.ObjectId.isValid(value)
-    ? { $or: [{ _id: value }, { slug: value }] } : { slug: value };
+const identifier = value => {
+    const id = String(value || "");
+    return mongoose.Types.ObjectId.isValid(id)
+        ? { $or: [{ _id: { $eq: id } }, { slug: { $eq: id } }] }
+        : { slug: { $eq: id } };
+};
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 const galleryFields = ["originalObjectName", "midObjectName", "lowObjectName"];
 const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);

@@ -45,7 +45,7 @@ function constantTimeEqual(a, b) {
 function hashBookingRequest({ provider, itemOrderIds, courierId, packageOverrides }) {
     return crypto.createHash("sha256").update(JSON.stringify({
         provider,
-        itemOrderIds: [...itemOrderIds].sort(),
+        itemOrderIds: [...itemOrderIds].sort((a, b) => String(a).localeCompare(String(b))),
         courierId: courierId ? String(courierId) : null,
         packageOverrides: packageOverrides || null,
     })).digest("hex");

@@ -245,11 +245,11 @@ const listAdminBlogs = withAdminBlog(async (req, res) => {
     if (req.query.status === "DRAFT" || req.query.status === "ARCHIVED") filter.status = req.query.status;
     else if (req.query.status === "PUBLISHED") Object.assign(filter, { status: "PUBLISHED", publishedAt: { $lte: new Date() } });
     else if (req.query.status === "SCHEDULED") Object.assign(filter, { status: "PUBLISHED", publishedAt: { $gt: new Date() } });
-    if (req.query.category) filter.category = String(req.query.category).trim();
-    if (req.query.tag) filter.tags = String(req.query.tag).trim();
+    if (typeof req.query.category === "string" && req.query.category.trim()) filter.category = req.query.category.trim();
+    if (typeof req.query.tag === "string" && req.query.tag.trim()) filter.tags = req.query.tag.trim();
     if (req.query.featured !== undefined) filter.isFeatured = req.query.featured === "true";
-    if (req.query.search) {
-        const escaped = String(req.query.search).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (typeof req.query.search === "string" && req.query.search.trim()) {
+        const escaped = req.query.search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         filter.$or = ["title", "slug", "summary", "category"].map(field => ({ [field]: { $regex: escaped, $options: "i" } }));
     }
     const total = await Blog.countDocuments(filter);

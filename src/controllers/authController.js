@@ -17,7 +17,13 @@ const OTP_MAX_ATTEMPTS = 5;
 const REFRESH_LOCK_TTL_MS = 5000;
 const ADMIN_RESET_TTL_MINUTES = 15;
 // Match the bcrypt cost for requests to unknown or inactive admin accounts.
-const ADMIN_LOGIN_DUMMY_HASH = "$2b$12$yBNfeK5zxh1kWk26AUk/4eD7h0r6N7nYW4m.MKov2PYxnKdCK/Qc2";
+let adminLoginDummyHashPromise;
+function getAdminLoginDummyHash() {
+    if (!adminLoginDummyHashPromise) {
+        adminLoginDummyHashPromise = bcrypt.hash(randomBytes(32).toString("hex"), 12);
+    }
+    return adminLoginDummyHashPromise;
+}
 const { normalizePhoneNumber, normalizeEmail } = Customer;
 
 function customerPublic(customer) {
@@ -404,7 +410,7 @@ const adminLogin = async (req, res, next) => {
     try {
         const { email, password, rememberMe } = req.body;
         const admin = await findActiveAdmin(normalizeEmail(email));
-        const matches = await bcrypt.compare(password, admin?.passwordHash || ADMIN_LOGIN_DUMMY_HASH);
+        const matches = await bcrypt.compare(password, admin?.passwordHash || await getAdminLoginDummyHash());
         if (!admin?.passwordHash || !matches) {
             return res.status(401).json({ success: false, message: "Invalid administrator credentials" });
         }

@@ -358,7 +358,7 @@ const addCartItemsBulk = async (req, res, next) => {
             lines.push({ productId, variantId, variantSku, quantity });
         }
 
-        const fingerprintInput = lines.map(line => `${line.productId}:${line.variantId || `sku:${line.variantSku}`}:${line.quantity}`).sort().join("|");
+        const fingerprintInput = lines.map(line => `${line.productId}:${line.variantId || `sku:${line.variantSku}`}:${line.quantity}`).sort((a, b) => a.localeCompare(b)).join("|");
         const fingerprint = crypto.createHash("sha256").update(fingerprintInput).digest("hex");
         const existingCart = await Cart.findOne({ customerId }).select("+processedBulkAdds");
         const existingReceipt = findActiveReceipt(existingCart?.processedBulkAdds, idempotencyKey);
@@ -518,7 +518,7 @@ const migrateGuestCart = async (req, res, next) => {
 
         const fingerprintPayload = normalizedLines
             .map(line => `${line.productId}:${line.variantId || `sku:${line.variantSku}`}:${line.quantity}`)
-            .sort()
+            .sort((a, b) => a.localeCompare(b))
             .join("|");
         const fingerprint = crypto.createHash("sha256").update(fingerprintPayload).digest("hex");
         const existingCart = await Cart.findOne({ customerId }).select("+processedMigrations");
