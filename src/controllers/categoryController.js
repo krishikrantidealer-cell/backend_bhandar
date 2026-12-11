@@ -5,18 +5,26 @@ const { canonicalTaxonomyImage, signTaxonomyImage, signCommittedTaxonomyImage } 
 const logger = require("../config/logger");
 const withTaxonomyWrite = require("../services/taxonomyWrite");
 const { attachAdminMedia, enqueueCategoryMediaCleanup, cleanupAdminMediaBatch } = require("../services/adminMediaLifecycle");
+const { getCached, setCached } = require("../services/publicResponseCache");
 
 async function attemptQueuedCategoryMediaCleanup() {
     try { await cleanupAdminMediaBatch(); }
     catch (error) { logger.error("category.media_cleanup_immediate_attempt_failed", { errorName: error?.name }); }
 }
 
-const withCategoryImages = async (category, sign = signTaxonomyImage) => ({
-    ...category,
-    bannerImage: await sign(category.bannerImage),
-    mainImage: await sign(category.mainImage),
-    ...(category.cataloguePdf ? { cataloguePdf: await sign(category.cataloguePdf) } : {})
-});
+const withCategoryImages = async (category, sign = signTaxonomyImage) => {
+    const [bannerImage, mainImage, cataloguePdf] = await Promise.all([
+        sign(category.bannerImage),
+        sign(category.mainImage),
+        category.cataloguePdf ? sign(category.cataloguePdf) : Promise.resolve(undefined),
+    ]);
+    return {
+        ...category,
+        bannerImage,
+        mainImage,
+        ...(category.cataloguePdf ? { cataloguePdf } : {})
+    };
+};
 
 const normalizeSlug = value => String(value || "")
     .trim()
@@ -229,12 +237,19 @@ const getAdminCategoryById = async (req, res, next) => {
 // GET /api/categories
 const getAllCategories = async (req, res, next) => {
     try {
+        const cached = getCached("categories:all");
+        if (cached) {
+            res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=120");
+            return res.json(cached);
+        }
         const rows = await Category.find({ isActive: true })
             .sort({ displayOrder: 1, name: 1, _id: 1 })
             .lean();
         const categories = await Promise.all(rows.map(row => withCategoryImages(publicCategory(row))));
-
-        return res.json({ success: true, count: categories.length, categories, data: categories });
+        const payload = { success: true, count: categories.length, categories, data: categories };
+        setCached("categories:all", payload);
+        res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=120");
+        return res.json(payload);
     } catch (error) {
         return next(error);
     }

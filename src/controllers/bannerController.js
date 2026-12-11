@@ -6,6 +6,7 @@ const Collection = require("../models/Collection");
 const { canonicalCatalogImage, catalogImageKey, signCatalogImage, signCommittedTaxonomyImage } = require("../config/gcs");
 const { stageBannerImages, normalizePlacement, isPromotionalPlacement } = require("../services/adminImageUpload");
 const { attachAdminMedia, enqueueReplacedMedia } = require("../services/adminMediaLifecycle");
+const { getCached, setCached, invalidatePrefix } = require("../services/publicResponseCache");
 const MAX_HOME_BANNERS = 6;
 const { Counter } = require("../models/Counter");
 
@@ -35,7 +36,8 @@ async function enforcePromotionalPlacementLimit(type, isActive, session, excludi
 
 async function withBannerImages(banner, sign = signCatalogImage) {
     const row = banner.toObject?.() ?? banner;
-    return { ...row, imageUrl: await sign(row.imageUrl), imageUrlMedium: await sign(row.imageUrlMedium) };
+    const [imageUrl, imageUrlMedium] = await Promise.all([sign(row.imageUrl), sign(row.imageUrlMedium)]);
+    return { ...row, imageUrl, imageUrlMedium };
 }
 
 const writableFields = new Set(["type", "title", "imageUrl", "imageUrlMedium", "linkType", "linkValue", "externalUrl", "displayOrder", "isActive"]);
@@ -186,12 +188,21 @@ async function filterUnavailableTargets(banners) {
 const getBanners = handle(async (req, res) => {
     const rawType = req.query.type ? normalizePlacement(req.query.type) : "";
     const type = rawType === "HERO" ? "HOME" : rawType;
+    const cacheKey = `banners:${type || "ALL"}`;
+    const cached = getCached(cacheKey);
+    if (cached) {
+        res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=120");
+        return res.json(cached);
+    }
     const match = { isActive: true };
     if (type) match.type = { $in: [type, type.toLowerCase()] };
     const banners = await filterUnavailableTargets(await queryBanners(match));
     const result = type === 'HOME' ? banners.slice(0, MAX_HOME_BANNERS)
         : isPromotionalPlacement(type) ? banners.slice(0, 1) : banners;
-    return res.json({ success: true, count: result.length, banners: result, data: result });
+    const payload = { success: true, count: result.length, banners: result, data: result };
+    setCached(cacheKey, payload);
+    res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=120");
+    return res.json(payload);
 });
 
 const getAdminBanners = handle(async (req, res) => {
@@ -207,6 +218,7 @@ const getAdminBanners = handle(async (req, res) => {
 
 const createBanner = handle(async (req, res) => {
     const banner = await saveNewBanner(bannerFields(req.body));
+    invalidatePrefix("banners:");
     return res.status(201).json({ success: true, banner: await withBannerImages(banner, signCommittedTaxonomyImage) });
 });
 
@@ -248,6 +260,7 @@ const updateBanner = handle(async (req, res) => {
         return saved;
     });
     if (!result) return res.status(404).json({ success: false, message: "Banner not found" });
+    invalidatePrefix("banners:");
     return res.json({ success: true, banner: await withBannerImages(result, signCommittedTaxonomyImage) });
 });
 
@@ -258,6 +271,7 @@ const deleteBanner = handle(async (req, res) => {
         return current;
     });
     if (!banner) return res.status(404).json({ success: false, message: "Banner not found" });
+    invalidatePrefix("banners:");
     return res.json({ success: true, message: "Banner deleted" });
 });
 
@@ -269,6 +283,7 @@ const uploadBannerImage = handle(async (req, res) => {
     await validateTarget(banner);
     const media = await stageBannerImages(req.file.buffer, banner.type);
     const saved = await saveNewBanner({ ...fields, type: banner.type, imageUrl: media.objectUrl, imageUrlMedium: media.mediumObjectUrl });
+    invalidatePrefix("banners:");
     return res.status(201).json({ success: true, banner: { ...saved.toObject(), imageUrl: media.url, imageUrlMedium: media.imageUrlMedium } });
 });
 

@@ -108,8 +108,13 @@ exports.getAdminReviews = async (req, res, next) => {
         res.set("Cache-Control", "private, no-store");
         const { page, limit, skip } = pagination(req.query, 50);
         const filter = { isDeleted: false };
-        if (req.query.status) filter.status = req.query.status;
-        if (req.query.productId) filter.productId = new mongoose.Types.ObjectId(req.query.productId);
+        if (typeof req.query.status === "string" && req.query.status.trim()) filter.status = req.query.status.trim();
+        if (req.query.productId !== undefined && req.query.productId !== "") {
+            if (typeof req.query.productId !== "string" || !mongoose.isObjectIdOrHexString(req.query.productId)) {
+                return res.status(400).json({ success: false, message: "A valid productId is required" });
+            }
+            filter.productId = new mongoose.Types.ObjectId(req.query.productId);
+        }
         if (req.query.rating) filter.rating = Number(req.query.rating);
         const [total, rows] = await Promise.all([
             Review.countDocuments(filter),

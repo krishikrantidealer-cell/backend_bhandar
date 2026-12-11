@@ -7,6 +7,7 @@ const InventoryAdjustment = require("../models/InventoryAdjustment");
 const { randomUUID } = require("node:crypto");
 const { canonicalCatalogImage } = require("../config/gcs");
 const catalogImageDelivery = require("../services/catalogImageDelivery");
+const { getCached, setCached } = require("../services/publicResponseCache");
 const { getRedisClient } = require("../config/redis");
 const withTaxonomyWrite = require("../services/taxonomyWrite");
 const { getActivePricingPolicy, computeDiscountBadge } = require("../services/pricingPolicyService");
@@ -93,6 +94,10 @@ function productWritePayload(body) {
 
 async function withGalleryLinks(product) {
     return catalogImageDelivery().withGallery(product);
+}
+
+async function withCatalogPreviewLink(product) {
+    return catalogImageDelivery({ primaryImageOnly: true, includeWidths: false }).withGallery(product);
 }
 
 function withAdminProductVersion(product) {
@@ -315,6 +320,13 @@ async function getAllProducts(req, res, next) {
         const sortPipeline = isTechnicalSearch && req.query.search?.trim()
             ? { _techPriority: -1, ...orderedSort }
             : orderedSort;
+        const compact = req.query.compact === "true";
+        const cacheKey = `products:list:${req.originalUrl}`;
+        const cached = getCached(cacheKey);
+        if (cached) {
+            res.set("Cache-Control", "public, max-age=30, stale-while-revalidate=60");
+            return res.json(cached);
+        }
         const [rows, total] = await Promise.all([
             Product.aggregate([
                 { $match: filter },
@@ -322,13 +334,18 @@ async function getAllProducts(req, res, next) {
                 { $sort: sortPipeline },
                 { $skip: (page - 1) * limit },
                 { $limit: limit },
-                { $unset: ["_cataloguePrice", "_techPriority", "_featuredRank"] }
+                { $unset: compact ? ["description", "_cataloguePrice", "_techPriority", "_featuredRank"] : ["_cataloguePrice", "_techPriority", "_featuredRank"] }
             ]),
             Product.countDocuments(filter)
         ]);
         const policy = await getActivePricingPolicy();
-        const products = await Promise.all(rows.map(row => withGalleryLinks(publicProduct(row, policy.discountBadgeRoundingMode))));
-        res.json({ success: true, total, page, pages: Math.ceil(total / limit), products, data: products });
+        const products = await Promise.all(rows.map(row => withCatalogPreviewLink(publicProduct(row, policy.discountBadgeRoundingMode))));
+        const payload = compact
+            ? { success: true, total, page, pages: Math.ceil(total / limit), products }
+            : { success: true, total, page, pages: Math.ceil(total / limit), products, data: products };
+        setCached(cacheKey, payload, 30 * 1000);
+        res.set("Cache-Control", "public, max-age=30, stale-while-revalidate=60");
+        res.json(payload);
     } catch (error) { next(error); }
 }
 

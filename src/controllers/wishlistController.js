@@ -105,7 +105,11 @@ const clearWishlist = async (req, res, next) => {
 // Compatibility endpoints for older storefront builds; storage remains variant-based.
 const addWishlistProduct = async (req, res, next) => {
     try {
-        const product = await Product.findOne({ _id: req.body.productId, status: "ACTIVE", isDeleted: false }).select("variants").lean();
+        const productId = req.body?.productId;
+        if (typeof productId !== "string" || !mongoose.Types.ObjectId.isValid(productId)) {
+            return res.status(400).json({ success: false, message: "A valid productId is required" });
+        }
+        const product = await Product.findOne({ _id: productId, status: "ACTIVE", isDeleted: false }).select("variants").lean();
         const variant = product?.variants?.find(item => item.isActive && item.isDefault)
             || product?.variants?.find(item => item.isActive);
         if (!variant) return res.status(404).json({ success: false, message: "Active product variant not found" });

@@ -96,9 +96,8 @@ const signCatalogImage = async (value, expiresMs = 6 * 60 * 60 * 1000) => {
     if (!asset) return value;
     const ttl = asset.target === bannerBucket ? 7 * 24 * 60 * 60 * 1000 : expiresMs;
     const cache = asset.target === bannerBucket ? bannerSignedUrls
-        : asset.target === productBucket && PRODUCT_IMAGE_KEY.test(asset.key) && ttl === 6 * 60 * 60 * 1000
-            ? productSignedUrls : null;
-    const cacheKey = cache ? asset.key : null;
+        : ttl === 6 * 60 * 60 * 1000 ? productSignedUrls : null;
+    const cacheKey = cache ? `${asset.target?.name || ""}:${asset.key}` : null;
     const now = Date.now();
     const cached = cacheKey && cache.get(cacheKey);
     if (cached && cached.reuseUntil > now) return cached.url;

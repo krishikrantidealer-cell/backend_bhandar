@@ -3,17 +3,20 @@ const Collection = require("../models/Collection");
 const Product = require("../models/Product");
 const { canonicalTaxonomyImage, signTaxonomyImage, signCommittedTaxonomyImage } = require("../config/gcs");
 const { attachAdminMedia, enqueueReplacedMedia } = require("../services/adminMediaLifecycle");
+const { getCached, setCached } = require("../services/publicResponseCache");
 const withTaxonomyWrite = require("../services/taxonomyWrite");
 
-const withCollectionImages = async (collection, sign = signTaxonomyImage) => ({
-    ...collection,
-    bannerImage: await sign(collection.bannerImage),
-    stripBanner: await sign(collection.stripBanner),
-    subCollections: await Promise.all((collection.subCollections || []).map(async child => ({
-        ...child,
-        image: await sign(child.image)
-    })))
-});
+const withCollectionImages = async (collection, sign = signTaxonomyImage) => {
+    const [bannerImage, stripBanner, subCollections] = await Promise.all([
+        sign(collection.bannerImage),
+        sign(collection.stripBanner),
+        Promise.all((collection.subCollections || []).map(async child => ({
+            ...child,
+            image: await sign(child.image)
+        }))),
+    ]);
+    return { ...collection, bannerImage, stripBanner, subCollections };
+};
 
 const normalizeSlug = value => String(value || "")
     .trim()
@@ -266,11 +269,19 @@ const attachProductCounts = async collection => {
 // GET /api/collections
 const getCollections = async (req, res, next) => {
     try {
+        const cached = getCached("collections:all");
+        if (cached) {
+            res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=120");
+            return res.json(cached);
+        }
         const rows = await Collection.find({ isActive: true, showInCollections: { $ne: false }, homepageKey: { $exists: false } })
             .sort({ priority: -1, name: 1, _id: 1 })
             .lean();
         const collections = await Promise.all(rows.map(async row => withCollectionImages(await attachProductCounts(activeCollection(row)))));
-        return res.json({ success: true, count: collections.length, collections, data: collections });
+        const payload = { success: true, count: collections.length, collections, data: collections };
+        setCached("collections:all", payload);
+        res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=120");
+        return res.json(payload);
     } catch (error) {
         return next(error);
     }

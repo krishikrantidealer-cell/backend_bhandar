@@ -14,7 +14,7 @@ async function readWidths(fields) {
     }
 }
 
-function catalogImageDelivery({ optional = false, includeWidths = !optional } = {}) {
+function catalogImageDelivery({ optional = false, includeWidths = !optional, primaryImageOnly = false } = {}) {
     const links = new Map();
     function sign(value) {
         if (!value) return Promise.resolve(value);
@@ -25,7 +25,18 @@ function catalogImageDelivery({ optional = false, includeWidths = !optional } = 
         return links.get(value);
     }
     async function withGallery(product) {
-        const productImages = await Promise.all((product.productImages || []).map(async image => {
+        const images = product.productImages || [];
+        if (primaryImageOnly) {
+            const image = images[0];
+            const productImages = image ? [{
+                _id: image._id,
+                url: await sign(image.lowObjectName || image.midObjectName || image.originalObjectName),
+                displayOrder: image.displayOrder,
+                altText: image.altText,
+            }] : [];
+            return { ...product, productImages };
+        }
+        const productImages = await Promise.all(images.map(async image => {
             const fields = ["originalObjectName", "midObjectName", "lowObjectName"];
             const [urls, [mid, low]] = await Promise.all([
                 Promise.all(fields.map(field => sign(image[field]))),
