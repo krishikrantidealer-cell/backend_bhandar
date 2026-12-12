@@ -438,6 +438,7 @@ async function calculateOrderTotals(lineItemsInput, couponCodeInput, session = n
         amountDue: duePaise / 100,
         codDue: (totalPaise - duePaise) / 100,
         allowedPaymentTypes,
+        minimumPartialPaymentPercentage: minimum,
         policySnapshot,
         packageSummary: {
             totalWeightGrams: Math.round(totalWeightGrams * 100) / 100,

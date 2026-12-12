@@ -5,7 +5,10 @@
 function operationalRecord(schema, kind, collection = "counters") {
     schema.set("collection", collection);
     schema.add({ recordKind: {
-        type: String, required: true, default: kind, enum: [kind], immutable: true,
+        type: String, required: true, enum: [kind], immutable: true,
+        // Hydrated records already carry their kind. Defaulting it on a loaded
+        // document runs Mongoose's immutable setter in strict mode.
+        default() { return this.$isNew ? kind : undefined; },
     } });
 
     // Convert path-level indexes into explicit scoped indexes as well.

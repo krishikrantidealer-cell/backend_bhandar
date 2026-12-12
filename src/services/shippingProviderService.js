@@ -193,31 +193,59 @@ async function createShiprocketBooking({ order, items, packageOverrides, courier
 }
 
 async function createVelocityBooking({ order, items, packageOverrides, courierId }, config) {
-    const pkg = computeOrderPackageMetrics(items, packageOverrides);
-    const addr = order.shippingAddress;
+    if (!config.warehouseId || !config.pickupLocation) {
+        throw providerError("Configure the Velocity warehouse ID and pickup location before booking", 409, "VELOCITY_WAREHOUSE_REQUIRED");
+    }
+    if (items.length !== order.items?.length) {
+        throw providerError("Velocity booking requires all order items in one shipment", 409, "VELOCITY_SPLIT_UNSUPPORTED");
+    }
+    const packageKeys = ["weightKg", "lengthCm", "breadthCm", "heightCm"];
+    if (packageKeys.some(key => !Number.isFinite(packageOverrides?.[key]) || packageOverrides[key] <= 0)) {
+        throw providerError("Enter the actual packed weight and box dimensions before booking", 400, "VELOCITY_PACKAGE_REQUIRED");
+    }
+    const pkg = packageOverrides;
+    const billing = order.billingAddress;
+    const shipping = order.shippingAddress;
     const isCod = order.payment?.paymentType === "COD" || order.payment?.paymentType === "PARTIAL";
-    const subTotal = Math.max(1, Math.round(items.reduce((sum, item) => sum + Number(item.lineTotal || 0), 0) * 100) / 100);
+    const codDue = order.payment?.codDue;
+    if (isCod && (!Number.isFinite(codDue) || codDue <= 0
+        || codDue !== order.financialSummary?.codDue || order.payment.codCollected > 0)) {
+        throw providerError("Verify the outstanding collection amount before booking", 409, "VELOCITY_COD_AMOUNT_INVALID");
+    }
+    const addressFields = (prefix, address) => ({
+        [`${prefix}_customer_name`]: [address.firstName, address.lastName].filter(Boolean).join(" "),
+        [`${prefix}_address`]: [address.addressLine1, address.addressLine2, address.villageArea].filter(Boolean).join(", "),
+        [`${prefix}_city`]: address.city,
+        [`${prefix}_state`]: address.state,
+        [`${prefix}_pincode`]: String(address.pincode),
+        [`${prefix}_country`]: address.country === "IN" ? "India" : address.country,
+        [`${prefix}_phone`]: String(address.phoneNumber).replace(/\D/g, "").slice(-10),
+    });
+    const billingFields = addressFields("billing", billing);
+    const shippingFields = addressFields("shipping", shipping);
+    const shippingIsBilling = Object.entries(billingFields).every(([key, value]) =>
+        shippingFields[key.replace(/^billing_/, "shipping_")] === value);
     const payload = {
         order_id: order.orderNumber,
-        order_date: new Date(order.placedAt || Date.now()).toISOString(),
-        pickup_pincode: config.pickupPincode,
-        customer_name: `${addr.firstName} ${addr.lastName || ""}`.trim(),
-        customer_phone: String(addr.phoneNumber).replace(/\D/g, "").slice(-10),
-        customer_address: addr.addressLine1,
-        customer_city: addr.city,
-        customer_state: addr.state,
-        customer_pincode: String(addr.pincode),
-        payment_method: isCod ? "cod" : "prepaid",
-        order_amount: subTotal,
-        weight: pkg.weightGrams,
+        order_date: new Date(order.placedAt || Date.now()).toISOString().slice(0, 16).replace("T", " "),
+        warehouse_id: config.warehouseId,
+        pickup_location: config.pickupLocation,
+        ...billingFields,
+        shipping_is_billing: shippingIsBilling,
+        ...(shippingIsBilling ? {} : shippingFields),
+        payment_method: isCod ? "COD" : "Prepaid",
+        sub_total: Math.round(items.reduce((sum, item) => sum + Number(item.lineTotal), 0) * 100) / 100,
+        cod_collectible: isCod ? codDue : 0,
+        shipping_charges: order.financialSummary?.deliveryCharges ?? 0,
+        weight: pkg.weightKg,
         length: pkg.lengthCm,
-        width: pkg.breadthCm,
+        breadth: pkg.breadthCm,
         height: pkg.heightCm,
-        items: items.map(item => ({
+        order_items: items.map(item => ({
             name: item.productSnapshot?.title || "Item",
             sku: item.variantSku,
-            quantity: item.quantity,
-            price: Number(item.unitPrice || 0),
+            units: item.quantity,
+            selling_price: Number(item.unitPrice),
         })),
     };
 
@@ -225,28 +253,44 @@ async function createVelocityBooking({ order, items, packageOverrides, courierId
         method: "POST",
         body: JSON.stringify(payload),
     }, "create_forward_order");
-    const createdData = created.result || created.data || created;
+    const createdData = created.payload || created.result || created.data || created;
     const providerOrderId = createdData?.order_id ? String(createdData.order_id) : null;
-    if (!providerOrderId) {
-        throw providerError("Velocity forward-order response missing order_id", 502, "SHIPPING_PROVIDER_INVALID");
+    const providerShipmentId = createdData?.shipment_id ? String(createdData.shipment_id) : null;
+    const uncertain = () => Object.assign(
+        providerError("Velocity booking could not be confirmed; reconcile before retrying", 503, "SHIPPING_PROVIDER_UNCERTAIN"),
+        { providerOrderId, providerShipmentId }
+    );
+    if (!providerOrderId || !providerShipmentId) {
+        throw uncertain();
     }
 
-    const shipPayload = { order_id: providerOrderId };
-    if (courierId) shipPayload.carrier_id = courierId;
-    const assigned = await velocityAuthorizedJson(config, "/custom/api/v1/forward-order-shipment", {
-        method: "POST",
-        body: JSON.stringify(shipPayload),
-    }, "assign_shipment");
-    const shipData = assigned.result || assigned.data || assigned;
+    let shipData = createdData;
+    if (!createdData.awb_code && !createdData.tracking_number && !createdData.awb) {
+        try {
+            const assigned = await velocityAuthorizedJson(config, "/custom/api/v1/forward-order-shipment", {
+                method: "POST",
+                body: JSON.stringify({ shipment_id: providerShipmentId, carrier_id: courierId || "" }),
+            }, "assign_shipment");
+            shipData = assigned.payload || assigned.result || assigned.data || assigned;
+        } catch {
+            throw uncertain();
+        }
+    }
+    const awb = shipData.awb_code || shipData.tracking_number || shipData.awb;
+    if (!awb) throw uncertain();
 
     return {
         provider: "VELOCITY",
         providerOrderId,
-        providerShipmentId: shipData?.shipment_id ? String(shipData.shipment_id) : null,
-        awbCode: shipData?.tracking_number || shipData?.awb ? String(shipData.tracking_number || shipData.awb) : null,
+        providerShipmentId,
+        awbCode: String(awb),
         courierId: shipData?.carrier_id ? String(shipData.carrier_id) : (courierId ? String(courierId) : null),
-        carrier: shipData?.carrier_name ? String(shipData.carrier_name) : null,
+        carrier: shipData?.courier_name || shipData?.carrier_name || null,
         rawStatus: shipData?.status ? String(shipData.status) : "CREATED",
+        labelStatus: [createdData, shipData].some(data => [1, true].includes(data.label_generated))
+            ? "GENERATED" : undefined,
+        pickupStatus: [createdData, shipData].some(data => [1, true].includes(data.pickup_generated))
+            ? "SCHEDULED" : undefined,
     };
 }
 
@@ -281,24 +325,24 @@ async function reconcileShipmentBooking({ provider, order, operation }, env = pr
         };
     }
 
-    const q = operation.providerShipmentId
-        ? `shipment_id=${encodeURIComponent(operation.providerShipmentId)}`
-        : `order_id=${encodeURIComponent(operation.providerOrderId || order.orderNumber)}`;
-    const resp = await velocityAuthorizedJson(resolved.config, `/custom/api/v1/shipments?${q}`, {
-        method: "GET",
+    const resp = await velocityAuthorizedJson(resolved.config, "/custom/api/v1/shipments", {
+        method: "POST",
+        body: JSON.stringify({ order_display_id: [order.orderNumber], page: 1, per_page: 2 }),
     }, "reconcile_shipment");
-    const data = resp?.result || resp?.data || resp;
-    const item = Array.isArray(data) ? data[0] : data;
-    if (!item || (!item.shipment_id && !item.order_id)) {
-        return { found: false };
+    // The shipment list returns internal UUIDs, while booking returns public provider IDs.
+    const item = resp?.data?.length === 1 && resp.data[0]?.attributes;
+    const awb = item?.tracking_number;
+    if (!awb || item.order?.display_id !== order.orderNumber
+        || (operation.awbCode && String(awb) !== operation.awbCode)) {
+        throw providerError("Velocity could not verify an assigned shipment; check the provider before retrying", 409, "SHIPMENT_RECONCILE_REQUIRED");
     }
     return {
         found: true,
         provider: "VELOCITY",
-        providerOrderId: item.order_id ? String(item.order_id) : (operation.providerOrderId || null),
-        providerShipmentId: item.shipment_id ? String(item.shipment_id) : (operation.providerShipmentId || null),
-        awbCode: item.tracking_number ? String(item.tracking_number) : (operation.awbCode || null),
-        carrier: item.carrier_name ? String(item.carrier_name) : (operation.carrier || null),
+        providerOrderId: operation.providerOrderId || null,
+        providerShipmentId: operation.providerShipmentId || null,
+        awbCode: String(awb),
+        carrier: item.carrier?.name || operation.carrier || null,
         rawStatus: item.status ? String(item.status) : "CREATED",
     };
 }
@@ -359,12 +403,28 @@ async function syncShipmentTracking({ provider, providerShipmentId, awbCode }, e
         };
     }
 
-    if (!providerShipmentId && !awbCode) {
+    if (awbCode) {
+        const awb = String(awbCode);
+        const resp = await velocityAuthorizedJson(resolved.config, "/custom/api/v1/order-tracking", {
+            method: "POST",
+            body: JSON.stringify({ awbs: [awb] }),
+        }, "track_awb");
+        const tracking = resp?.result?.[awb]?.tracking_data;
+        const rawStatus = tracking?.shipment_status;
+        if (typeof rawStatus !== "string" || !rawStatus.trim()) {
+            throw providerError("Velocity did not return a tracking status for this AWB", 502, "SHIPPING_PROVIDER_INVALID");
+        }
+        return {
+            rawStatus: rawStatus.trim(),
+            occurredAt: new Date(),
+            labelStatus: tracking.label_url ? "GENERATED" : undefined,
+        };
+    }
+
+    if (!providerShipmentId) {
         throw providerError("providerShipmentId or AWB code is required to track a Velocity shipment", 409, "SHIPMENT_NOT_BOOKED");
     }
-    const q = providerShipmentId
-        ? `shipment_id=${encodeURIComponent(providerShipmentId)}`
-        : `tracking_number=${encodeURIComponent(awbCode)}`;
+    const q = `shipment_id=${encodeURIComponent(providerShipmentId)}`;
     const resp = await velocityAuthorizedJson(resolved.config, `/custom/api/v1/shipments?${q}`, {
         method: "GET",
     }, "track_shipment");

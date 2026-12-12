@@ -260,7 +260,11 @@ const OrderSchema = new mongoose.Schema({
     orderNumber: { type: String, required: true, trim: true, immutable: true, maxlength: 100 },
     checkoutGroupId: { type: String, default: null, trim: true, maxlength: 100 },
     idempotencyKey: { type: String, required: true, trim: true, immutable: true, maxlength: 100 },
-    checkoutMode: { type: String, enum: ["CART", "BUY_NOW"], default: "CART", immutable: true },
+    // Apply the default only to new orders. During hydration it can conflict
+    // with a stored BUY_NOW value on this immutable path.
+    checkoutMode: { type: String, enum: ["CART", "BUY_NOW"], default: function () {
+        return this.isNew ? "CART" : undefined;
+    }, immutable: true },
     customerId: { type: String, required: true, trim: true, immutable: true, index: true, maxlength: 64 },
     customerSnapshot: { type: CustomerSnapshotSchema, required: true },
     shippingAddress: { type: OrderAddressSchema, required: true },

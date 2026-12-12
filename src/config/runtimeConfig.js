@@ -337,6 +337,8 @@ function getShippingOperationsConfig(env = process.env) {
 
     const velocityToken = firstConfigured(env.VELOCITY_API_TOKEN) || "";
     const velocityPickupPincode = firstConfigured(env.VELOCITY_PICKUP_PINCODE) || "";
+    const velocityWarehouseId = firstConfigured(env.VELOCITY_WAREHOUSE_ID) || "";
+    const velocityPickupLocation = firstConfigured(env.VELOCITY_PICKUP_LOCATION) || "";
     const velocityWebhookSecret = firstConfigured(env.VELOCITY_WEBHOOK_SECRET) || "";
     const velocityBaseUrl = validateHttpsBaseUrl(env.VELOCITY_API_URL, "https://shazam.velocity.in", "VELOCITY_API_URL");
     const velocityTimeoutMs = parseBoundedInt(env.VELOCITY_TIMEOUT_MS, 5000, 500, 15000, "VELOCITY_TIMEOUT_MS");
@@ -371,6 +373,8 @@ function getShippingOperationsConfig(env = process.env) {
             baseUrl: velocityBaseUrl,
             apiToken: velocityToken,
             pickupPincode: velocityPickupPincode,
+            warehouseId: velocityWarehouseId,
+            pickupLocation: velocityPickupLocation,
             webhookSecret: velocityWebhookSecret,
             timeoutMs: velocityTimeoutMs,
         },

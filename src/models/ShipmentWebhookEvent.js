@@ -12,7 +12,7 @@ const ShipmentWebhookEventSchema = new mongoose.Schema({
     attempts: { type: Number, default: 1, min: 1, validate: Number.isInteger },
     processedAt: { type: Date, default: null },
     lastError: { type: String, default: null, maxlength: 128 },
-}, { timestamps: true, versionKey: "version", strict: "throw" });
+}, { timestamps: true, versionKey: "version", strict: "throw", optimisticConcurrency: true });
 
 ShipmentWebhookEventSchema.index({ provider: 1, eventId: 1 }, { unique: true });
 

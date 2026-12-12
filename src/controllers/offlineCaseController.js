@@ -2,6 +2,7 @@ const crypto = require("node:crypto");
 const mongoose = require("mongoose");
 const Order = require("../models/Order");
 const OfflineCase = require("../models/OfflineCase");
+const ShipmentOperation = require("../models/ShipmentOperation");
 const ManualRefundLedger = require("../models/ManualRefundLedger");
 const { moneyPaise } = require("../services/checkoutCalculator");
 const {
@@ -19,7 +20,10 @@ const FORBIDDEN_KYC_KEYS = new Set([
 ]);
 
 const ALLOWED_CASE_TRANSITIONS = {
-    SUPPORT_CONTACTED: new Set(["CANCEL_APPROVED", "CANCEL_REJECTED", "RETURN_APPROVED", "RETURN_REJECTED", "EXCHANGE_UNDER_REVIEW"]),
+    SUPPORT_CONTACTED: {
+        CANCELLATION: new Set(["CANCEL_APPROVED", "CANCEL_REJECTED"]),
+        RETURN: new Set(["RETURN_APPROVED", "RETURN_REJECTED"]),
+    },
     RETURN_APPROVED: new Set(["MANIFEST_ISSUED", "RETURN_REJECTED"]),
     MANIFEST_ISSUED: new Set(["PARCEL_RECEIVED"]),
     PARCEL_RECEIVED: new Set(["INSPECTION_APPROVED", "INSPECTION_REJECTED"]),
@@ -373,7 +377,9 @@ const transitionOfflineCase = async (req, res, next) => {
                     throw caseError("Case was modified concurrently; reload and retry", 409, "CASE_VERSION_CONFLICT");
                 }
 
-                const allowedNext = ALLOWED_CASE_TRANSITIONS[currentCase.status];
+                const allowedNext = currentCase.status === "SUPPORT_CONTACTED"
+                    ? ALLOWED_CASE_TRANSITIONS.SUPPORT_CONTACTED[currentCase.caseType]
+                    : ALLOWED_CASE_TRANSITIONS[currentCase.status];
                 if (!allowedNext || !allowedNext.has(nextStatus)) {
                     throw caseError(`Transition from ${currentCase.status} to ${nextStatus} is not permitted`, 409, "INVALID_CASE_TRANSITION");
                 }
@@ -459,23 +465,29 @@ const transitionOfflineCase = async (req, res, next) => {
                     if (selected.some(item => !["PENDING", "CONFIRMED"].includes(item.itemStatus))) {
                         throw caseError("Only unshipped items can be cancelled", 409, "INVALID_ITEM_STATE");
                     }
+                    const outstandingShipment = await ShipmentOperation.exists({
+                        orderId: order._id,
+                        itemOrderIds: { $in: currentCase.itemOrderIds },
+                        bookingState: { $in: ["PENDING", "BOOKING", "BOOKED", "UNCERTAIN"] },
+                    }).session(session);
+                    if (outstandingShipment) {
+                        throw caseError("Cancel or reconcile the active carrier shipment before approving the order cancellation", 409, "ACTIVE_SHIPMENT");
+                    }
                     if (!currentCase.logistics.stockRestored) {
                         await restoreOrderItemInventory(selected, session);
                         currentCase.logistics.stockRestored = true;
                     }
-                    order.items = order.items.map(item => !ids.has(item.itemOrderId) ? item : {
-                        ...plain(item),
-                        itemStatus: "CANCELLED",
-                        cancellation: {
-                            ...plain(item.cancellation),
+                    for (const item of selected) {
+                        item.itemStatus = "CANCELLED";
+                        item.set("cancellation", {
                             status: "CANCELLED",
                             cancelledBy: "ADMIN",
                             reason: currentCase.reasonNotes || currentCase.reasonCode,
                             requestedAt: currentCase.supportContactedAt,
                             cancelledAt: now,
                             carrierVoidStatus: "NOT_REQUIRED",
-                        },
-                    });
+                        });
+                    }
                     refreshAfterCancellation(order);
                     if (order.items.length && order.items.every(item => item.itemStatus === "CANCELLED")) {
                         order.cancelledAt = now;

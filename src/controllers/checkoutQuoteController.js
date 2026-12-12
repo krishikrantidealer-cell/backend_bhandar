@@ -10,7 +10,6 @@ const {
     hashAddress,
     checkoutAddress,
     calculateOrderTotals,
-    resolveMinimumPartialPercentage,
 } = require("../services/checkoutCalculator");
 
 const QUOTE_TTL_MS = 15 * 60 * 1000;
@@ -178,10 +177,7 @@ const createCheckoutQuote = async (req, res, next) => {
                 expiresAt: quoteDoc.expiresAt,
                 paymentType: quoteDoc.paymentType,
                 advancePercentage: quoteDoc.advancePercentage,
-                minimumPartialPaymentPercentage: resolveMinimumPartialPercentage(
-                    calculated.verifiedItems.map(item => item.variant),
-                    calculated.policySnapshot
-                ),
+                minimumPartialPaymentPercentage: calculated.minimumPartialPaymentPercentage,
                 allowedPaymentTypes: quoteDoc.allowedPaymentTypes,
                 couponCode: quoteDoc.couponCode,
                 coupon: calculated.couponSnapshot,

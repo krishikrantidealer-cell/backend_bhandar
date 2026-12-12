@@ -162,12 +162,11 @@ function applyCanonicalTrackingUpdate(order, nextStatus, { occurredAt = new Date
 }
 
 function deriveCanonicalStatusFromOrder(order) {
-    if (order?.trackingState?.canonicalStatus && CANONICAL_TRACKING_META[order.trackingState.canonicalStatus]) {
-        return order.trackingState.canonicalStatus;
-    }
     const overall = String(order?.overallStatus || "").toUpperCase();
     if (overall === "CANCELLED") return "CANCELLED";
     if (overall === "DELIVERED") return "DELIVERED";
+    const storedStatus = order?.trackingState?.canonicalStatus;
+    if (CANONICAL_TRACKING_META[storedStatus] && storedStatus !== "ORDER_PLACED") return storedStatus;
     if (overall === "REFUNDED") {
         const hadDelivery = (order?.items || []).some(item => ["DELIVERED", "RETURNED", "RETURN_REQUESTED", "REFUNDED"].includes(item.itemStatus)
             && (order?.fulfillments || []).some(f => f.status === "DELIVERED" && (f.itemOrderIds || []).includes(item.itemOrderId)));
@@ -191,14 +190,21 @@ function deriveCanonicalStatusFromOrder(order) {
 }
 
 function buildCustomerTrackingView(order) {
-    const status = deriveCanonicalStatusFromOrder(order);
-    const meta = CANONICAL_TRACKING_META[status] || CANONICAL_TRACKING_META.ORDER_PLACED;
+    const orderStatus = deriveCanonicalStatusFromOrder(order);
+    const shipments = (order.fulfillments || []).flatMap(fulfillment => fulfillment.shipments || []);
+    const cancelledShipment = shipments.find(shipment => shipment.bookingState === "CANCELLED");
+    const showShipmentCancellation = cancelledShipment
+        && !["DELIVERED", "CANCELLED"].includes(orderStatus)
+        && !shipments.some(shipment => shipment.bookingState === "BOOKED");
+    const status = showShipmentCancellation ? "DELIVERY_ISSUE" : orderStatus;
+    const meta = showShipmentCancellation
+        ? { label: "Shipment cancelled", message: "The courier shipment was cancelled. Your order is still active." }
+        : CANONICAL_TRACKING_META[status] || CANONICAL_TRACKING_META.ORDER_PLACED;
     const storedTimeline = Array.isArray(order?.trackingState?.timeline) && order.trackingState.timeline.length > 0
         ? order.trackingState.timeline
         : [{
-            status,
-            label: meta.label,
-            message: meta.message,
+            status: orderStatus,
+            ...CANONICAL_TRACKING_META[orderStatus],
             occurredAt: order?.trackingState?.lastEventAt || order?.placedAt || order?.createdAt || new Date(),
         }];
 
@@ -208,9 +214,20 @@ function buildCustomerTrackingView(order) {
         status,
         label: meta.label,
         message: meta.message,
+        shipmentCancelled: Boolean(showShipmentCancellation),
         placedAt: order.placedAt || order.createdAt || null,
-        updatedAt: order?.trackingState?.lastEventAt || order.updatedAt || order.placedAt || null,
-        timeline: storedTimeline.map(entry => ({
+        updatedAt: (showShipmentCancellation && cancelledShipment.lastTrackingUpdateAt)
+            || order?.trackingState?.lastEventAt || order.updatedAt || order.placedAt || null,
+        shipments: (order.fulfillments || []).flatMap(fulfillment =>
+            (fulfillment.shipments || [])
+                .filter(shipment => shipment.bookingState === "BOOKED" && shipment.awbCode)
+                .map(shipment => ({ carrier: shipment.carrier, trackingNumber: shipment.awbCode }))
+        ),
+        timeline: [...storedTimeline, ...(showShipmentCancellation ? [{
+            status,
+            ...meta,
+            occurredAt: cancelledShipment.lastTrackingUpdateAt || order.updatedAt,
+        }] : [])].map(entry => ({
             status: entry.status,
             label: entry.label || CANONICAL_TRACKING_META[entry.status]?.label || entry.status,
             message: entry.message || CANONICAL_TRACKING_META[entry.status]?.message || "",
