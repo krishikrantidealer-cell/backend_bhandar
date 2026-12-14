@@ -666,8 +666,9 @@ async function processCarrierWebhook({ provider, eventId, rawStatus, rawSubStatu
             }
 
             const shipmentIdentifiers = [];
-            if (awbCode) shipmentIdentifiers.push({ provider, awbCode });
-            if (providerShipmentId) shipmentIdentifiers.push({ provider, providerShipmentId });
+            // Include the partial-index predicates so MongoDB can use the identifier indexes.
+            if (awbCode) shipmentIdentifiers.push({ provider, awbCode: { $eq: awbCode, $type: "string", $gt: "" } });
+            if (providerShipmentId) shipmentIdentifiers.push({ provider, providerShipmentId: { $eq: providerShipmentId, $type: "string", $gt: "" } });
             if (providerOrderId) shipmentIdentifiers.push({ provider, providerOrderId });
             if (orderNumber) shipmentIdentifiers.push({ provider, orderNumber });
 

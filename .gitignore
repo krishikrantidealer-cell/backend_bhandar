@@ -35,6 +35,7 @@ scripts/
 scripts/*
 !scripts/migrate-customer-directory-indexes.js
 !scripts/migrate-legacy-suspended-customers.js
+!scripts/migrate-shipment-identifier-indexes.js
 
 
 

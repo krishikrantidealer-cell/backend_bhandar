@@ -56,7 +56,12 @@ const ShipmentOperationSchema = new mongoose.Schema({
 }, { timestamps: true, versionKey: "version", strict: "throw", optimisticConcurrency: true });
 
 ShipmentOperationSchema.index({ orderId: 1, idempotencyKey: 1 }, { unique: true });
-ShipmentOperationSchema.index({ provider: 1, providerShipmentId: 1 }, { unique: true, sparse: true });
-ShipmentOperationSchema.index({ provider: 1, awbCode: 1 }, { unique: true, sparse: true });
+for (const field of ["providerShipmentId", "awbCode"]) {
+    ShipmentOperationSchema.index({ provider: 1, [field]: 1 }, {
+        name: `unique_shipment_${field}`,
+        unique: true,
+        partialFilterExpression: { [field]: { $type: "string", $gt: "" } },
+    });
+}
 
 module.exports = mongoose.model("ShipmentOperation", ShipmentOperationSchema, "shipment_operations");

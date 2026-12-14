@@ -4,9 +4,22 @@ const mongoose = require("mongoose");
 const Blog = require("../src/models/Blog");
 const Review = require("../src/models/Review");
 const Order = require("../src/models/Order");
+const ShipmentOperation = require("../src/models/ShipmentOperation");
 const { orderDateKey } = require("../src/models/Counter");
 
 test.after(async () => { await mongoose.disconnect(); });
+
+test("shipment identifiers are unique per provider only once assigned", () => {
+    const indexes = ShipmentOperation.schema.indexes();
+    for (const field of ["providerShipmentId", "awbCode"]) {
+        const matches = indexes.filter(([key]) => key.provider === 1 && key[field] === 1);
+        assert.equal(matches.length, 1);
+        const [, options] = matches[0];
+        assert.equal(options.unique, true);
+        assert.equal(options.sparse, undefined);
+        assert.deepEqual(options.partialFilterExpression, { [field]: { $type: "string", $gt: "" } });
+    }
+});
 
 test("order sequence dates roll over at midnight in India", () => {
     assert.equal(orderDateKey(new Date("2026-11-19T18:29:59.999Z")), "20261119");
