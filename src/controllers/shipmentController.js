@@ -151,6 +151,21 @@ const getOrderShipments = async (req, res, next) => {
                     void markOrdersChanged();
                     void markProductsChanged();
                     void markDashboardChanged();
+                } else {
+                    const pendingOps = await ShipmentOperation.find({
+                        orderId: order._id,
+                        provider: "VELOCITY",
+                        bookingState: { $ne: "CANCELLED" },
+                        pickupStatus: { $ne: "PICKED_UP" },
+                        awbCode: { $type: "string", $gt: "" },
+                    }).select("awbCode").lean();
+                    const retryAwbs = [...new Set([
+                        ...(order.velocityDispatch.cancelRequestedAwbs || []),
+                        ...pendingOps.map(op => op.awbCode),
+                    ].filter(Boolean))];
+                    if (retryAwbs.length) {
+                        await cancelVelocityAwbsDirect(retryAwbs).catch(() => {});
+                    }
                 }
             } catch (error) {
                 logger.warn("orders.velocity_cancellation_reconcile_deferred", { orderNumber: order.orderNumber, errorName: error?.name });
@@ -573,7 +588,13 @@ async function processCarrierWebhook({ provider, eventId, rawStatus, rawSubStatu
             try {
                 await cancelVelocityAwbsDirect([autoCancelAwb]);
             } catch (error) {
-                logger.warn("orders.velocity_auto_cancel_failed", { errorCode: error?.code || error?.name });
+                logger.warn("orders.velocity_auto_cancel_retry", { errorCode: error?.code || error?.name });
+                await new Promise(resolve => setTimeout(resolve, 1200));
+                try {
+                    await cancelVelocityAwbsDirect([autoCancelAwb]);
+                } catch (retryError) {
+                    logger.warn("orders.velocity_auto_cancel_failed", { errorCode: retryError?.code || retryError?.name });
+                }
             }
         }
         return { status: "ok", duplicate: false, mappedCanonicalStatus: mapped };
