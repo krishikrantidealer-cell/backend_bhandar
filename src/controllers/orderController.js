@@ -1572,7 +1572,7 @@ const requestOrderCancellation = async (req, res, next) => {
             .filter(Boolean))];
         const hasVelocityOrder = Boolean(initial.velocityDispatch?.providerOrderId)
             || knownAwbs.length > 0
-            || ["SUBMITTED", "CANCEL_REQUESTED"].includes(initial.velocityDispatch?.state);
+            || ["SUBMITTED", "CANCEL_REQUESTED", "NEEDS_REVIEW", "SENDING"].includes(initial.velocityDispatch?.state);
 
         if (hasVelocityOrder && initial.velocityDispatch?.state !== "VOIDED") {
             const request = await requestVelocityOrderCancellation(initial.orderNumber, { knownAwbs });
@@ -1733,7 +1733,7 @@ const cancelOrderItems = async (req, res, next) => {
             .filter(op => op.provider === "VELOCITY" && op.bookingState !== "CANCELLED" && op.awbCode)
             .map(op => String(op.awbCode).trim())
             .filter(Boolean))];
-        if (initial.overallStatus !== "CANCELLED" && (["SUBMITTED", "CANCEL_REQUESTED"].includes(initial.velocityDispatch?.state) || adminKnownAwbs.length > 0)) {
+        if (initial.overallStatus !== "CANCELLED" && (["SUBMITTED", "CANCEL_REQUESTED", "NEEDS_REVIEW", "SENDING"].includes(initial.velocityDispatch?.state) || adminKnownAwbs.length > 0)) {
             if (initial.velocityDispatch?.state !== "CANCEL_REQUESTED") {
                 const request = await requestVelocityOrderCancellation(initial.orderNumber, { knownAwbs: adminKnownAwbs, allowMissingAsVoided: false });
                 if (request.state === "REQUESTED" || request.state === "AWAITING_VELOCITY_NEW_CANCEL") {

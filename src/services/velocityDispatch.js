@@ -18,8 +18,8 @@ function canCancelUnshippedOrder(order, operations = [], { allowSubmitted = fals
     return ["PENDING", "CONFIRMED"].includes(order.overallStatus)
         && !postPickupStatuses.includes(carrierStatus)
         && ["reserved", "confirmed"].includes(order.inventoryReservationStatus)
-        && (!dispatchState || ["PENDING", "VOIDED", "NEEDS_REVIEW"].includes(dispatchState)
-            || (allowSubmitted && ["SUBMITTED", "CANCEL_REQUESTED"].includes(dispatchState) && Boolean(order.velocityDispatch?.providerOrderId)))
+        && (!dispatchState || ["PENDING", "VOIDED"].includes(dispatchState)
+            || (allowSubmitted && ["SUBMITTED", "CANCEL_REQUESTED", "NEEDS_REVIEW"].includes(dispatchState) && Boolean(order.velocityDispatch?.providerOrderId)))
         && items.some(item => ["PENDING", "CONFIRMED"].includes(item.itemStatus))
         && items.every(item => ["PENDING", "CONFIRMED", "CANCELLED"].includes(item.itemStatus))
         && !hasPickedUpOperation
