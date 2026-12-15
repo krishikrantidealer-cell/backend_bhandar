@@ -12,6 +12,7 @@ const {
     MAX_VELOCITY_CHARGE_AWBS,
     getVelocityShipmentCharges,
     verifyVelocityOrderVoided,
+    cancelVelocityAwbsDirect,
 } = require("../services/shippingProviderService");
 const {
     mapProviderStatusToCanonical,
@@ -234,6 +235,15 @@ function applyShipmentTrackingMilestone(order, op, mappedStatus, rawStatus, occu
     if (applied && ["SHIPPED", "OUT_FOR_DELIVERY"].includes(canonicalStatus)) {
         op.cancellationRequestedAt = null;
         op.pickupStatus = "PICKED_UP";
+        if (order.customerCancellationRequest && ["REQUESTED", "CARRIER_CANCEL_REQUESTED"].includes(order.customerCancellationRequest.status)) {
+            order.customerCancellationRequest.status = "REJECTED";
+            order.customerCancellationRequest.resolvedAt = occurredAt;
+            order.customerCancellationRequest.resolvedBy = "SYSTEM";
+            order.customerCancellationRequest.resolutionNote = "Order was picked up by courier before cancellation could complete";
+        }
+        if (order.velocityDispatch?.state === "CANCEL_REQUESTED") {
+            order.velocityDispatch.state = "SUBMITTED";
+        }
         order.items = order.items.map(item =>
             ids.has(item.itemOrderId) && item.itemStatus === "CONFIRMED"
                 ? { ...plain(item), itemStatus: "DISPATCHED" }
@@ -245,6 +255,15 @@ function applyShipmentTrackingMilestone(order, op, mappedStatus, rawStatus, occu
     } else if (applied && canonicalStatus === "DELIVERED") {
         op.cancellationRequestedAt = null;
         op.pickupStatus = "PICKED_UP";
+        if (order.customerCancellationRequest && ["REQUESTED", "CARRIER_CANCEL_REQUESTED"].includes(order.customerCancellationRequest.status)) {
+            order.customerCancellationRequest.status = "REJECTED";
+            order.customerCancellationRequest.resolvedAt = occurredAt;
+            order.customerCancellationRequest.resolvedBy = "SYSTEM";
+            order.customerCancellationRequest.resolutionNote = "Order was delivered before cancellation could complete";
+        }
+        if (order.velocityDispatch?.state === "CANCEL_REQUESTED") {
+            order.velocityDispatch.state = "SUBMITTED";
+        }
         order.items = order.items.map(item =>
             ids.has(item.itemOrderId) && ["CONFIRMED", "DISPATCHED"].includes(item.itemStatus)
                 ? { ...plain(item), itemStatus: "DELIVERED" }
@@ -325,10 +344,13 @@ async function registerDispatchedShipment({ orderNumber, providerOrderId, provid
     const order = await Order.findOne({
         ...(orderNumber ? { orderNumber } : { "velocityDispatch.providerOrderId": providerOrderId }),
         overallStatus: { $in: ["CONFIRMED", "SHIPPED"] },
-        "velocityDispatch.state": { $in: ["SENDING", "SUBMITTED", "NEEDS_REVIEW"] },
+        "velocityDispatch.state": { $in: ["SENDING", "SUBMITTED", "NEEDS_REVIEW", "CANCEL_REQUESTED"] },
     }).session(session);
-    if (!order || (order.velocityDispatch.providerOrderId && order.velocityDispatch.providerOrderId !== providerOrderId)) return null;
-    if (order.velocityDispatch.providerShipmentId && order.velocityDispatch.providerShipmentId !== providerShipmentId) return null;
+    if (!order) return null;
+    if (!orderNumber) {
+        if (order.velocityDispatch?.providerOrderId && String(order.velocityDispatch.providerOrderId) !== String(providerOrderId)) return null;
+        if (order.velocityDispatch?.providerShipmentId && String(order.velocityDispatch.providerShipmentId) !== String(providerShipmentId)) return null;
+    }
     const existing = await ShipmentOperation.exists({
         orderId: order._id, provider: "VELOCITY", bookingState: { $in: ["BOOKING", "BOOKED", "UNCERTAIN", "CANCELLED"] },
     }).session(session);
@@ -348,8 +370,23 @@ async function registerDispatchedShipment({ orderNumber, providerOrderId, provid
         idempotencyKey: crypto.randomUUID(),
         requestHash: crypto.createHash("sha256").update(`VELOCITY|${providerShipmentId}|${awbCode}`).digest("hex"),
     });
-    order.velocityDispatch = { state: "SUBMITTED", providerOrderId, providerShipmentId, startedAt: order.velocityDispatch.startedAt };
-    return { order, operation };
+    const wasCancelRequested = order.velocityDispatch?.state === "CANCEL_REQUESTED";
+    if (wasCancelRequested) {
+        order.velocityDispatch = {
+            ...plain(order.velocityDispatch),
+            state: "CANCEL_REQUESTED",
+            providerOrderId,
+            providerShipmentId,
+            cancelRequestedAwbs: [awbCode],
+            cancelConfirmedAwbs: [],
+        };
+        if (order.customerCancellationRequest?.status === "REQUESTED") {
+            order.customerCancellationRequest.status = "CARRIER_CANCEL_REQUESTED";
+        }
+    } else {
+        order.velocityDispatch = { state: "SUBMITTED", providerOrderId, providerShipmentId, startedAt: order.velocityDispatch.startedAt };
+    }
+    return { order, operation, autoCancelAwb: wasCancelRequested ? awbCode : null };
 }
 
 async function processCarrierWebhook({ provider, eventId, rawStatus, rawSubStatus, awbCode, providerShipmentId, providerOrderId, orderNumber, occurredAt, carrierName, shipmentType }) {
@@ -360,6 +397,7 @@ async function processCarrierWebhook({ provider, eventId, rawStatus, rawSubStatu
     }
 
     let cancellationFinalized = false;
+    let autoCancelAwb = null;
     try {
         await mongoose.connection.transaction(async session => {
             const event = await ShipmentWebhookEvent.findById(eventDoc._id).session(session);
@@ -466,6 +504,9 @@ async function processCarrierWebhook({ provider, eventId, rawStatus, rawSubStatu
                 if (dispatched) {
                     order = dispatched.order;
                     op = dispatched.operation;
+                    if (dispatched.autoCancelAwb && mapped === "PROCESSING") {
+                        autoCancelAwb = dispatched.autoCancelAwb;
+                    }
                 }
             }
 
@@ -528,6 +569,13 @@ async function processCarrierWebhook({ provider, eventId, rawStatus, rawSubStatu
         void markOrdersChanged();
         void markDashboardChanged();
         if (cancellationFinalized) void markProductsChanged();
+        if (autoCancelAwb) {
+            try {
+                await cancelVelocityAwbsDirect([autoCancelAwb]);
+            } catch (error) {
+                logger.warn("orders.velocity_auto_cancel_failed", { errorCode: error?.code || error?.name });
+            }
+        }
         return { status: "ok", duplicate: false, mappedCanonicalStatus: mapped };
     } catch (err) {
         await ShipmentWebhookEvent.updateOne(

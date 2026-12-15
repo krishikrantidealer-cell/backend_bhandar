@@ -211,16 +211,45 @@ async function getVelocityOrderShipments(orderNumber, { status, env = process.en
     return rows;
 }
 
-async function requestVelocityOrderCancellation(orderNumber, env = process.env) {
+async function requestVelocityOrderCancellation(orderNumber, { knownAwbs = [], allowMissingAsVoided = false, env = process.env } = {}) {
+    const cleanKnownAwbs = [...new Set((knownAwbs || []).map(a => String(a || "").trim()).filter(Boolean))];
     const rows = await getVelocityOrderShipments(orderNumber, { env });
+    if (!rows.length) {
+        if (cleanKnownAwbs.length) {
+            if (cleanKnownAwbs.length > 50) {
+                throw providerError("Velocity allows at most 50 AWBs per cancellation request.", 409, "VELOCITY_CANCELLATION_LIMIT");
+            }
+            const config = velocityConfig(env);
+            const response = await velocityAuthorizedJson(config, "/custom/api/v1/cancel-order", {
+                method: "POST",
+                body: JSON.stringify({ awbs: cleanKnownAwbs }),
+            }, "cancel_order");
+            return {
+                state: "REQUESTED",
+                awbs: cleanKnownAwbs,
+                providerMessage: String(response.message || "Cancellation request accepted by Velocity"),
+            };
+        }
+        if (allowMissingAsVoided) {
+            return {
+                state: "VOIDED",
+                awbs: [],
+                providerMessage: "Velocity no longer lists this order; Bhandar will finalize the cancellation.",
+            };
+        }
+        return {
+            state: "AWAITING_VELOCITY_NEW_CANCEL",
+            awbs: [],
+            providerMessage: "Order is awaiting cancellation in Velocity's New queue (no AWB found yet). Admin must cancel it in Velocity's dashboard.",
+        };
+    }
+
     const activeRows = rows.filter(row => !VOIDED_VELOCITY_STATUSES.has(normalizeVelocityStatus(row.status)));
     if (!activeRows.length) {
         return {
             state: "VOIDED",
             awbs: rows.map(row => String(row.tracking_number || "").trim()).filter(Boolean),
-            providerMessage: rows.length
-                ? "Velocity already cancelled this order."
-                : "Velocity no longer lists this order; Bhandar will finalize the cancellation.",
+            providerMessage: "Velocity already cancelled this order.",
         };
     }
 
@@ -254,6 +283,76 @@ async function requestVelocityOrderCancellation(orderNumber, env = process.env) 
         state: "REQUESTED",
         awbs,
         providerMessage: String(response.message || "Cancellation request accepted by Velocity"),
+    };
+}
+
+async function cancelVelocityAwbsDirect(awbs, env = process.env) {
+    if (!Array.isArray(awbs) || awbs.length === 0) return null;
+    if (awbs.length > 50) {
+        throw providerError("Velocity allows at most 50 AWBs per cancellation request.", 409, "VELOCITY_CANCELLATION_LIMIT");
+    }
+    const config = velocityConfig(env);
+    const response = await velocityAuthorizedJson(config, "/custom/api/v1/cancel-order", {
+        method: "POST",
+        body: JSON.stringify({ awbs }),
+    }, "cancel_order_direct");
+    return { state: "REQUESTED", awbs, providerMessage: String(response.message || "Cancellation request accepted by Velocity") };
+}
+
+async function createVelocityReverseOrder(order, { reason = "Customer return", itemOrderIds = null } = {}, env = process.env) {
+    const config = velocityConfig(env);
+    if (!config.warehouseId || !config.pickupLocation) {
+        throw providerError("Configure the Velocity warehouse ID and pickup location before creating a reverse pickup", 409, "VELOCITY_WAREHOUSE_REQUIRED");
+    }
+    const shipping = order.shippingAddress || {};
+    const packageSummary = order.packageSummary || {};
+    const dims = packageSummary.packageDimensions || { length: 10, width: 10, height: 10 };
+    const weightKg = Number(packageSummary.totalWeightGrams) > 0
+        ? Math.round(Number(packageSummary.totalWeightGrams)) / 1000
+        : 0.5;
+    const selectedIds = Array.isArray(itemOrderIds) && itemOrderIds.length ? new Set(itemOrderIds) : null;
+    const items = (order.items || []).filter(item =>
+        item.itemStatus !== "CANCELLED" && (!selectedIds || selectedIds.has(item.itemOrderId)));
+    if (!items.length) {
+        throw providerError("No eligible items found for reverse pickup", 400, "VELOCITY_REVERSE_ITEMS_REQUIRED");
+    }
+    const returnOrderId = `${order.orderNumber}-RET-${Date.now().toString(36).toUpperCase()}`;
+    const payload = {
+        order_id: returnOrderId,
+        order_date: new Date().toISOString().slice(0, 16).replace("T", " "),
+        warehouse_id: config.warehouseId,
+        pickup_location: config.pickupLocation,
+        pickup_customer_name: [shipping.firstName, shipping.lastName].filter(Boolean).join(" ") || "Customer",
+        pickup_address: [shipping.addressLine1, shipping.addressLine2, shipping.villageArea].filter(Boolean).join(", "),
+        pickup_city: shipping.city,
+        pickup_state: shipping.state,
+        pickup_pincode: String(shipping.pincode || ""),
+        pickup_country: shipping.country === "IN" ? "India" : (shipping.country || "India"),
+        pickup_phone: String(shipping.phoneNumber || "").replace(/\D/g, "").slice(-10),
+        sub_total: Math.round(items.reduce((sum, item) => sum + Number(item.lineTotal || 0), 0) * 100) / 100,
+        length: Number(dims.length) || 10,
+        breadth: Number(dims.width) || 10,
+        height: Number(dims.height) || 10,
+        weight: weightKg,
+        reason: String(reason || "Customer return").slice(0, 250),
+        order_items: items.map(item => ({
+            name: item.productSnapshot?.title || "Item",
+            sku: item.variantSku,
+            units: item.quantity,
+            selling_price: Number(item.unitPrice || 0),
+        })),
+    };
+    const created = await velocityAuthorizedJson(config, "/custom/api/v2/reverse-order-orchestration", {
+        method: "POST",
+        body: JSON.stringify(payload),
+    }, "create_reverse_order");
+    const data = created.payload || created.result || created.data || created;
+    return {
+        returnOrderId,
+        providerOrderId: data?.order_id ? String(data.order_id) : null,
+        providerShipmentId: data?.shipment_id ? String(data.shipment_id) : null,
+        awbCode: data?.awb_code || data?.tracking_number || data?.awb ? String(data.awb_code || data.tracking_number || data.awb) : null,
+        carrierName: data?.courier_name || data?.carrier_name ? String(data.courier_name || data.carrier_name) : null,
     };
 }
 
@@ -312,4 +411,6 @@ module.exports = {
     verifyVelocityUnassignedOrderVoided,
     requestVelocityOrderCancellation,
     requestVelocityPendingOrderCancellation: requestVelocityOrderCancellation,
+    cancelVelocityAwbsDirect,
+    createVelocityReverseOrder,
 };

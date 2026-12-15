@@ -21,7 +21,7 @@ const logger = require("../config/logger");
 const { markDashboardChanged, markProductsChanged, markOrdersChanged } = require("../services/dashboardUpdates");
 const { queueVelocityDispatch, canCancelUnshippedOrder } = require("../services/velocityDispatch");
 const ShipmentOperation = require("../models/ShipmentOperation");
-const { verifyVelocityOrderVoided, requestVelocityOrderCancellation } = require("../services/shippingProviderService");
+const { verifyVelocityOrderVoided, requestVelocityOrderCancellation, createVelocityReverseOrder } = require("../services/shippingProviderService");
 const { monitoringOrderStatusExpression, monitoringPaymentStatusExpression, adminOrderView, paymentStatus } = require("../services/orderMonitoring");
 const { invalidatePublic } = require("../services/publicCache");
 const {
@@ -1393,6 +1393,148 @@ function shipmentFor(itemOrderIds, value, now) {
         pickupConfirmedAt: now, lastTrackingUpdateAt: now, lastTrackingDescription: value.lastTrackingDescription || null, deliveredAt: null };
 }
 
+// POST /api/orders/:id/return-request (customer only, delivered orders only)
+const requestOrderReturn = async (req, res, next) => {
+    try {
+        const reason = optionalReason(req.body?.reason) || "Requested by customer";
+        const customer = req.user?.role === "customer" ? await Customer.findByAnyId(req.user.id) : null;
+        if (!customer) throw orderError("Customer account required", 403);
+        const customerIds = new Set(Customer.idValues(customer._id).map(String));
+
+        const order = await Order.findOne(orderLookup(req.params.id));
+        if (!order) throw orderError("Order not found", 404);
+        if (!customerIds.has(String(order.customerId))) {
+            throw orderError("Forbidden: Access to this order is denied", 403);
+        }
+        if (order.overallStatus !== "DELIVERED" && order.trackingState?.canonicalStatus !== "DELIVERED") {
+            throw orderError("Returns can only be requested after the order is delivered.", 409, "RETURN_NOT_ALLOWED_BEFORE_DELIVERY");
+        }
+        if (["REQUESTED", "APPROVED"].includes(order.customerReturnRequest?.status)) {
+            return res.json({
+                success: true,
+                data: customerOrderView(order),
+                returnRequest: {
+                    state: order.customerReturnRequest.status,
+                    message: order.customerReturnRequest.status === "APPROVED"
+                        ? "Return approved and reverse pickup scheduled."
+                        : "Return request is already under review.",
+                },
+            });
+        }
+        const now = new Date();
+        order.customerReturnRequest = {
+            status: "REQUESTED",
+            reason,
+            requestedAt: now,
+            resolvedAt: null,
+            resolvedBy: null,
+            resolutionNote: null,
+            reverseOrderId: null,
+            reverseAwb: null,
+            reverseCarrier: null,
+        };
+        await order.save();
+        void markOrdersChanged();
+        return res.status(202).json({
+            success: true,
+            data: customerOrderView(order),
+            returnRequest: {
+                state: "REQUESTED",
+                message: "Return request submitted. Our team will review and schedule a reverse pickup.",
+            },
+        });
+    } catch (error) {
+        if (error?.code && (error?.statusCode || error?.status)) {
+            return res.status(error.statusCode || error.status).json({
+                success: false,
+                code: error.code,
+                message: error.message,
+                requestId: req.requestId,
+            });
+        }
+        return next(error);
+    }
+};
+
+// POST /api/orders/:id/return-approve (admin only — triggers Velocity reverse-order-orchestration)
+const approveOrderReturnReversePickup = async (req, res, next) => {
+    try {
+        const note = optionalReason(req.body?.note) || "Approved for reverse pickup";
+        const order = await Order.findOne(orderLookup(req.params.id));
+        if (!order) throw orderError("Order not found", 404);
+        if (order.overallStatus !== "DELIVERED" && order.trackingState?.canonicalStatus !== "DELIVERED") {
+            throw orderError("Reverse pickup can only be created for delivered orders.", 409, "RETURN_NOT_ALLOWED_BEFORE_DELIVERY");
+        }
+        if (order.customerReturnRequest?.status === "APPROVED" && order.customerReturnRequest?.reverseOrderId) {
+            return res.json({ success: true, data: adminOrderView(order) });
+        }
+        const reason = order.customerReturnRequest?.reason || note;
+        const reverse = await createVelocityReverseOrder(order, { reason });
+        const now = new Date();
+        order.customerReturnRequest = {
+            status: "APPROVED",
+            reason,
+            requestedAt: order.customerReturnRequest?.requestedAt || now,
+            resolvedAt: now,
+            resolvedBy: "ADMIN",
+            resolutionNote: note,
+            reverseOrderId: reverse.providerOrderId || reverse.returnOrderId,
+            reverseAwb: reverse.awbCode,
+            reverseCarrier: reverse.carrierName,
+        };
+        order.velocityReverseTracking = {
+            kind: "return",
+            status: "return_pickup_scheduled",
+            occurredAt: now,
+        };
+        await order.save();
+        void markOrdersChanged();
+        return res.json({ success: true, data: adminOrderView(order) });
+    } catch (error) {
+        if (error?.code && (error?.statusCode || error?.status)) {
+            return res.status(error.statusCode || error.status).json({
+                success: false,
+                code: error.code,
+                message: error.message,
+                requestId: req.requestId,
+            });
+        }
+        return next(error);
+    }
+};
+
+// POST /api/orders/:id/return-reject (admin only)
+const rejectOrderReturn = async (req, res, next) => {
+    try {
+        const note = optionalReason(req.body?.note) || "Return request rejected by Admin";
+        const order = await Order.findOne(orderLookup(req.params.id));
+        if (!order) throw orderError("Order not found", 404);
+        const now = new Date();
+        order.customerReturnRequest = {
+            ...(plain(order.customerReturnRequest)),
+            status: "REJECTED",
+            reason: order.customerReturnRequest?.reason || note,
+            requestedAt: order.customerReturnRequest?.requestedAt || now,
+            resolvedAt: now,
+            resolvedBy: "ADMIN",
+            resolutionNote: note,
+        };
+        await order.save();
+        void markOrdersChanged();
+        return res.json({ success: true, data: adminOrderView(order) });
+    } catch (error) {
+        if (error?.code && (error?.statusCode || error?.status)) {
+            return res.status(error.statusCode || error.status).json({
+                success: false,
+                code: error.code,
+                message: error.message,
+                requestId: req.requestId,
+            });
+        }
+        return next(error);
+    }
+};
+
 // POST /api/orders/:id/cancel-request (customer only, owner-scoped, pre-pickup only)
 const requestOrderCancellation = async (req, res, next) => {
     try {
@@ -1424,15 +1566,23 @@ const requestOrderCancellation = async (req, res, next) => {
         }
 
         let verifiedVelocityOrderId;
-        if (["SUBMITTED", "CANCEL_REQUESTED"].includes(initial.velocityDispatch?.state) && initial.velocityDispatch?.providerOrderId) {
-            const request = await requestVelocityOrderCancellation(initial.orderNumber);
+        const knownAwbs = [...new Set(operations
+            .filter(op => op.provider === "VELOCITY" && op.bookingState !== "CANCELLED" && op.awbCode)
+            .map(op => String(op.awbCode).trim())
+            .filter(Boolean))];
+        const hasVelocityOrder = Boolean(initial.velocityDispatch?.providerOrderId)
+            || knownAwbs.length > 0
+            || ["SUBMITTED", "CANCEL_REQUESTED"].includes(initial.velocityDispatch?.state);
+
+        if (hasVelocityOrder && initial.velocityDispatch?.state !== "VOIDED") {
+            const request = await requestVelocityOrderCancellation(initial.orderNumber, { knownAwbs });
             if (request.state === "REQUESTED" || request.state === "AWAITING_VELOCITY_NEW_CANCEL") {
                 const now = new Date();
                 const reqStatus = request.state === "REQUESTED" ? "CARRIER_CANCEL_REQUESTED" : "REQUESTED";
                 const updated = await Order.findOneAndUpdate({
                     _id: initial._id,
                     overallStatus: { $ne: "CANCELLED" },
-                    "velocityDispatch.state": { $in: ["SUBMITTED", "CANCEL_REQUESTED"] },
+                    "velocityDispatch.state": { $in: ["SUBMITTED", "CANCEL_REQUESTED", "NEEDS_REVIEW", "SENDING", "PENDING"] },
                 }, {
                     $set: {
                         "velocityDispatch.state": "CANCEL_REQUESTED",
@@ -1578,14 +1728,18 @@ const cancelOrderItems = async (req, res, next) => {
             throw orderError("This order has entered the shipped or delivery flow and can no longer be cancelled by Admin", 409, "ORDER_CANCELLATION_NOT_AVAILABLE");
         }
         let verifiedVelocityOrderId;
-        if (initial.overallStatus !== "CANCELLED" && ["SUBMITTED", "CANCEL_REQUESTED"].includes(initial.velocityDispatch?.state)) {
-            if (initial.velocityDispatch.state === "SUBMITTED") {
-                const request = await requestVelocityOrderCancellation(initial.orderNumber);
+        const adminOps = await ShipmentOperation.find({ orderId: initial._id }).select("provider bookingState awbCode").lean();
+        const adminKnownAwbs = [...new Set(adminOps
+            .filter(op => op.provider === "VELOCITY" && op.bookingState !== "CANCELLED" && op.awbCode)
+            .map(op => String(op.awbCode).trim())
+            .filter(Boolean))];
+        if (initial.overallStatus !== "CANCELLED" && (["SUBMITTED", "CANCEL_REQUESTED"].includes(initial.velocityDispatch?.state) || adminKnownAwbs.length > 0)) {
+            if (initial.velocityDispatch?.state !== "CANCEL_REQUESTED") {
+                const request = await requestVelocityOrderCancellation(initial.orderNumber, { knownAwbs: adminKnownAwbs, allowMissingAsVoided: false });
                 if (request.state === "REQUESTED" || request.state === "AWAITING_VELOCITY_NEW_CANCEL") {
                     const pendingOrder = await Order.findOneAndUpdate({
                         _id: initial._id,
                         overallStatus: { $ne: "CANCELLED" },
-                        "velocityDispatch.state": "SUBMITTED",
                     }, {
                         $set: {
                             "velocityDispatch.state": "CANCEL_REQUESTED",
@@ -1603,9 +1757,9 @@ const cancelOrderItems = async (req, res, next) => {
                         cancellation: { state: request.state, message: request.providerMessage },
                     });
                 }
-                verifiedVelocityOrderId = initial.velocityDispatch.providerOrderId;
+                verifiedVelocityOrderId = initial.velocityDispatch?.providerOrderId;
             } else {
-                const request = await requestVelocityOrderCancellation(initial.orderNumber);
+                const request = await requestVelocityOrderCancellation(initial.orderNumber, { knownAwbs: adminKnownAwbs, allowMissingAsVoided: true });
                 if (request.state !== "VOIDED") {
                     const updateFields = {};
                     if (request.state === "REQUESTED" && request.awbs.length) {
@@ -1974,6 +2128,9 @@ module.exports = {
     getOrderById,
     cancelOrderItems,
     requestOrderCancellation,
+    requestOrderReturn,
+    approveOrderReturnReversePickup,
+    rejectOrderReturn,
     getMyOrders,
     getOrdersByCustomer,
     createOrder,

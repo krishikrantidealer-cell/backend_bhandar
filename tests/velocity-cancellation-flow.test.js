@@ -9,9 +9,13 @@ const { canCancelUnshippedOrder } = require("../src/services/velocityDispatch");
 const {
     requestVelocityOrderCancellation,
     verifyVelocityOrderVoided,
+    createVelocityReverseOrder,
 } = require("../src/services/shippingProviderService");
 const { setVelocityTransport, resetVelocityTransport } = require("../src/services/velocityQuoteAdapter");
-const { requestOrderCancellation } = require("../src/controllers/orderController");
+const { requestOrderCancellation, requestOrderReturn } = require("../src/controllers/orderController");
+const { handleVelocityWebhook } = require("../src/controllers/shipmentController");
+const Event = require("../src/models/ShipmentWebhookEvent");
+const crypto = require("node:crypto");
 
 function withVelocityEnv(t) {
     const prev = {
@@ -149,4 +153,184 @@ test("customer cancel-request rejects orders already picked up", async t => {
     }, res, err => { throw err; });
     assert.equal(res.statusCode, 409);
     assert.equal(res.body.code, "ORDER_ALREADY_SHIPPED");
+});
+
+test("Order schema allows CUSTOMER actor in statusHistory and cancelledBy", () => {
+    const actorValues = Order.schema.path("statusHistory").schema.path("actor").enumValues;
+    assert.ok(actorValues.includes("CUSTOMER"), "statusHistory.actor must allow CUSTOMER");
+    const cancelledByValues = Order.schema.path("items").schema.path("cancellation").schema.path("cancelledBy").enumValues;
+    assert.ok(cancelledByValues.includes("CUSTOMER"), "items.cancellation.cancelledBy must allow CUSTOMER");
+});
+
+test("AWB assignment on a CANCEL_REQUESTED order automatically triggers Velocity /cancel-order", async t => {
+    withVelocityEnv(t);
+    const prevSecret = process.env.VELOCITY_WEBHOOK_SECRET;
+    process.env.VELOCITY_WEBHOOK_SECRET = "vel-test-secret";
+    t.after(() => {
+        if (prevSecret === undefined) delete process.env.VELOCITY_WEBHOOK_SECRET;
+        else process.env.VELOCITY_WEBHOOK_SECRET = prevSecret;
+    });
+
+    const cancelCalls = [];
+    setVelocityTransport(async (url, options) => {
+        cancelCalls.push({ url, body: JSON.parse(options.body) });
+        return new Response(JSON.stringify({ message: "Bulk Shipment cancellation is in progress." }), { status: 200 });
+    });
+
+    const session = {};
+    const event = { _id: "ev-auto", attempts: 1, status: "processing", save: async () => {} };
+    const order = {
+        _id: new mongoose.Types.ObjectId(),
+        orderNumber: "ORD-AUTO-1",
+        overallStatus: "CONFIRMED",
+        items: [{ itemOrderId: "item-1", itemStatus: "CONFIRMED" }],
+        fulfillments: [],
+        velocityDispatch: { state: "CANCEL_REQUESTED", providerOrderId: "VEL-ORD-1", providerShipmentId: "VEL-SHP-1" },
+        customerCancellationRequest: { status: "REQUESTED", reason: "Cancel me" },
+        setOverallStatus(status) { this.overallStatus = status; },
+        save: async () => {},
+    };
+    t.mock.method(Event, "findOne", async () => null);
+    t.mock.method(Event, "create", async () => event);
+    t.mock.method(Event, "findById", () => ({ session: async () => event }));
+    t.mock.method(mongoose.connection, "transaction", async run => run(session));
+    t.mock.method(ShipmentOperation, "find", () => ({ limit: () => ({ session: async () => [] }) }));
+    t.mock.method(ShipmentOperation, "exists", () => ({ session: async () => null }));
+    t.mock.method(ShipmentOperation.prototype, "save", async () => {});
+    t.mock.method(Order, "findOne", () => ({ session: async () => order }));
+
+    const body = {
+        data: {
+            order_id: "VEL-ORD-1",
+            shipment_id: "VEL-SHP-1",
+            order_display_id: "ORD-AUTO-1",
+            tracking_number: "AWB-AUTO-1",
+            carrier_name: "Delhivery",
+            shipment_type: "forward",
+            status: "ready_to_ship",
+        },
+    };
+    const rawBody = Buffer.from(JSON.stringify(body));
+    const sig = crypto.createHmac("sha256", "vel-test-secret").update(rawBody).digest("hex");
+    const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(v) { this.body = v; return this; } };
+    await handleVelocityWebhook({ body, rawBody, get: k => (k === "x-velocity-signature" ? sig : null) }, res, err => { throw err; });
+
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(res.statusCode, 200);
+    assert.equal(order.velocityDispatch.state, "CANCEL_REQUESTED");
+    assert.equal(order.customerCancellationRequest.status, "CARRIER_CANCEL_REQUESTED");
+    assert.equal(cancelCalls.length, 1);
+    assert.ok(cancelCalls[0].url.endsWith("/custom/api/v1/cancel-order"));
+    assert.deepEqual(cancelCalls[0].body, { awbs: ["AWB-AUTO-1"] });
+});
+
+test("customer cancellation request fades to REJECTED when courier picks up shipment", async t => {
+    const prevSecret = process.env.VELOCITY_WEBHOOK_SECRET;
+    process.env.VELOCITY_WEBHOOK_SECRET = "vel-test-secret";
+    t.after(() => {
+        if (prevSecret === undefined) delete process.env.VELOCITY_WEBHOOK_SECRET;
+        else process.env.VELOCITY_WEBHOOK_SECRET = prevSecret;
+    });
+
+    const session = {};
+    const event = { _id: "ev-fade", attempts: 1, status: "processing", save: async () => {} };
+    const order = {
+        _id: new mongoose.Types.ObjectId(),
+        orderNumber: "ORD-FADE-1",
+        overallStatus: "CONFIRMED",
+        items: [{ itemOrderId: "item-1", itemStatus: "CONFIRMED" }],
+        fulfillments: [],
+        velocityDispatch: { state: "CANCEL_REQUESTED", providerOrderId: "VEL-ORD-2" },
+        customerCancellationRequest: { status: "CARRIER_CANCEL_REQUESTED", reason: "Too late" },
+        setOverallStatus(status) { this.overallStatus = status; },
+        save: async () => {},
+    };
+    const shipment = {
+        orderId: order._id,
+        orderNumber: "ORD-FADE-1",
+        operationId: "op-fade",
+        provider: "VELOCITY",
+        awbCode: "AWB-FADE-1",
+        bookingState: "BOOKED",
+        itemOrderIds: ["item-1"],
+        auditTrail: [],
+        save: async () => {},
+    };
+    t.mock.method(Event, "findOne", async () => null);
+    t.mock.method(Event, "create", async () => event);
+    t.mock.method(Event, "findById", () => ({ session: async () => event }));
+    t.mock.method(mongoose.connection, "transaction", async run => run(session));
+    t.mock.method(ShipmentOperation, "find", () => ({ limit: () => ({ session: async () => [shipment] }) }));
+    t.mock.method(Order, "findById", () => ({ session: async () => order }));
+
+    const body = { data: { tracking_number: "AWB-FADE-1", order_display_id: "ORD-FADE-1", shipment_type: "forward", status: "picked_up" } };
+    const rawBody = Buffer.from(JSON.stringify(body));
+    const sig = crypto.createHmac("sha256", "vel-test-secret").update(rawBody).digest("hex");
+    const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(v) { this.body = v; return this; } };
+    await handleVelocityWebhook({ body, rawBody, get: k => (k === "x-velocity-signature" ? sig : null) }, res, err => { throw err; });
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(order.overallStatus, "SHIPPED");
+    assert.equal(order.customerCancellationRequest.status, "REJECTED");
+    assert.equal(order.velocityDispatch.state, "SUBMITTED");
+});
+
+test("customer return-request rejects orders not yet DELIVERED and createVelocityReverseOrder posts v2 orchestration", async t => {
+    withVelocityEnv(t);
+    const customerId = new mongoose.Types.ObjectId();
+    t.mock.method(Customer, "findByAnyId", async () => ({ _id: customerId }));
+    t.mock.method(Customer, "idValues", id => [id]);
+    t.mock.method(Order, "findOne", async () => ({
+        _id: new mongoose.Types.ObjectId(),
+        orderNumber: "KB-RET-1",
+        customerId,
+        overallStatus: "SHIPPED",
+        trackingState: { canonicalStatus: "SHIPPED" },
+    }));
+
+    const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(v) { this.body = v; return this; } };
+    await requestOrderReturn({
+        params: { id: "KB-RET-1" },
+        user: { role: "customer", id: String(customerId) },
+        body: { reason: "Damaged" },
+    }, res, err => { throw err; });
+    assert.equal(res.statusCode, 409);
+    assert.equal(res.body.code, "RETURN_NOT_ALLOWED_BEFORE_DELIVERY");
+
+    process.env.VELOCITY_WAREHOUSE_ID = "WHBAER";
+    process.env.VELOCITY_PICKUP_LOCATION = "Website Dispatch";
+    const calls = [];
+    setVelocityTransport(async (url, options) => {
+        calls.push({ url, body: JSON.parse(options.body) });
+        return new Response(JSON.stringify({
+            data: { order_id: "VEL-RET-1", shipment_id: "VEL-RSHP-1", awb_code: "RET-AWB-1", courier_name: "Delhivery" },
+        }), { status: 200 });
+    });
+    const rev = await createVelocityReverseOrder({
+        orderNumber: "KB-RET-1",
+        shippingAddress: { firstName: "Ramesh", addressLine1: "Line 1", city: "Bhopal", state: "MP", pincode: "462023", phoneNumber: "9999999999" },
+        items: [{ itemOrderId: "item-1", variantSku: "SKU-1", quantity: 1, unitPrice: 330, lineTotal: 330, itemStatus: "DELIVERED", productSnapshot: { title: "Emaan-19" } }],
+    }, { reason: "Damaged" });
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].url.endsWith("/custom/api/v2/reverse-order-orchestration"));
+    assert.equal(rev.awbCode, "RET-AWB-1");
+});
+
+test("requestVelocityOrderCancellation falls back to knownAwbs when /shipments returns empty", async t => {
+    withVelocityEnv(t);
+    const calls = [];
+    setVelocityTransport(async (url, options) => {
+        calls.push({ url, body: JSON.parse(options.body) });
+        if (url.endsWith("/custom/api/v1/shipments")) {
+            return new Response(JSON.stringify({ data: [], meta: { total: 0 } }), { status: 200 });
+        }
+        if (url.endsWith("/custom/api/v1/cancel-order")) {
+            return new Response(JSON.stringify({ message: "Bulk Shipment cancellation is in progress." }), { status: 200 });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+    });
+    const res = await requestVelocityOrderCancellation("KB-KNOWN-1", { knownAwbs: ["AWB-KNOWN-1"] });
+    assert.equal(res.state, "REQUESTED");
+    assert.deepEqual(res.awbs, ["AWB-KNOWN-1"]);
+    assert.equal(calls.length, 2);
 });

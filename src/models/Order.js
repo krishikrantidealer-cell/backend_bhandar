@@ -230,7 +230,7 @@ const StatusHistorySchema = new mongoose.Schema({
     status: { type: String, enum: ORDER_STATUSES, required: true },
     itemOrderIds: { type: [{ type: String, trim: true }], default: [] },
     occurredAt: { type: Date, required: true },
-    actor: { type: String, enum: ["SYSTEM", "ADMIN"], required: true },
+    actor: { type: String, enum: ["SYSTEM", "ADMIN", "CUSTOMER"], required: true },
     adminId: { type: String, trim: true, maxlength: 64 },
     note: { type: String, default: "", trim: true, maxlength: 1000 }
 }, { _id: false, strict: "throw" });
@@ -325,6 +325,24 @@ const OrderSchema = new mongoose.Schema({
             resolvedAt: { type: Date, default: null },
             resolvedBy: { type: String, enum: ["SYSTEM", "ADMIN"], default: null },
             resolutionNote: { type: String, default: null, trim: true, maxlength: 500 },
+        }, { _id: false, strict: "throw" }),
+        default: undefined,
+    },
+    customerReturnRequest: {
+        type: new mongoose.Schema({
+            status: {
+                type: String,
+                enum: ["NONE", "REQUESTED", "APPROVED", "REJECTED"],
+                default: "NONE",
+            },
+            reason: { type: String, default: null, trim: true, maxlength: 500 },
+            requestedAt: { type: Date, default: null },
+            resolvedAt: { type: Date, default: null },
+            resolvedBy: { type: String, enum: ["SYSTEM", "ADMIN"], default: null },
+            resolutionNote: { type: String, default: null, trim: true, maxlength: 500 },
+            reverseOrderId: { type: String, default: null, trim: true, maxlength: 100 },
+            reverseAwb: { type: String, default: null, trim: true, maxlength: 100 },
+            reverseCarrier: { type: String, default: null, trim: true, maxlength: 120 },
         }, { _id: false, strict: "throw" }),
         default: undefined,
     },

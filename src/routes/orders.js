@@ -17,6 +17,9 @@ const {
     handleRazorpayWebhook,
     cancelOrderItems,
     requestOrderCancellation,
+    requestOrderReturn,
+    approveOrderReturnReversePickup,
+    rejectOrderReturn,
 } = require("../controllers/orderController");
 const {
     getOrderTracking,
@@ -49,6 +52,8 @@ router.get("/", authMiddleware, adminMiddleware, validateAdminOrderQuery, getAll
 // Admin monitors fulfillment and may cancel an eligible unshipped order.
 const adminOrderWrite = [authMiddleware, adminMiddleware, validateOrderId, adminWriteRateLimiter];
 router.post("/:id/cancel", ...adminOrderWrite, cancelOrderItems);
+router.post("/:id/return-approve", ...adminOrderWrite, approveOrderReturnReversePickup);
+router.post("/:id/return-reject", ...adminOrderWrite, rejectOrderReturn);
 router.get("/:id/shipments", authMiddleware, adminMiddleware, validateOrderId, getOrderShipments);
 router.get("/:id/shipments/charges", authMiddleware, adminMiddleware, validateOrderId, getOrderShipmentCharges);
 
@@ -74,6 +79,9 @@ router.get("/customer/:emailOrPhone", authMiddleware, validateCustomerOrderLooku
 
 // POST /api/orders/:id/cancel-request — customer-only pre-pickup cancellation request
 router.post("/:id/cancel-request", authMiddleware, customerOnly, validateOrderId, adminWriteRateLimiter, requestOrderCancellation);
+
+// POST /api/orders/:id/return-request — customer-only post-delivery return request
+router.post("/:id/return-request", authMiddleware, customerOnly, validateOrderId, adminWriteRateLimiter, requestOrderReturn);
 
 // GET /api/orders/:id/tracking        — owner-scoped canonical delivery tracking view
 router.get("/:id/tracking", validateOrderId, authMiddleware, getOrderTracking);

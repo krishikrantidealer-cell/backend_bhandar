@@ -244,8 +244,14 @@ function buildCustomerTrackingView(order) {
 
     const reverse = order.velocityReverseTracking;
     const reverseKind = reverse?.kind === "exchange" ? "Exchange" : "Return";
-    const reverseLabel = reverse && (/delivered$/i.test(reverse.status) ? `${reverseKind} received`
-        : /cancelled$|rejected$/i.test(reverse.status) ? `${reverseKind} cancelled` : `${reverseKind} in progress`);
+    const reverseStatusNorm = String(reverse?.status || "").trim().toLowerCase();
+    const reverseLabel = reverse && (/delivered$/i.test(reverseStatusNorm) ? `${reverseKind} received`
+        : /qc_failed$/i.test(reverseStatusNorm) ? `${reverseKind} QC failed`
+            : /cancelled$|rejected$/i.test(reverseStatusNorm) ? `${reverseKind} cancelled`
+                : /lost$/i.test(reverseStatusNorm) ? `${reverseKind} lost`
+                    : /in_transit$/i.test(reverseStatusNorm) ? `${reverseKind} in transit`
+                        : /pickup_scheduled$/i.test(reverseStatusNorm) ? `${reverseKind} pickup scheduled`
+                            : `${reverseKind} in progress`);
 
     return {
         orderId: String(order._id),
@@ -261,6 +267,19 @@ function buildCustomerTrackingView(order) {
                     reason: order.customerCancellationRequest.reason || null,
                     requestedAt: order.customerCancellationRequest.requestedAt || null,
                     resolvedAt: order.customerCancellationRequest.resolvedAt || null,
+                    resolutionNote: order.customerCancellationRequest.resolutionNote || null,
+                },
+            }
+            : {}),
+        ...(order.customerReturnRequest?.status && order.customerReturnRequest.status !== "NONE"
+            ? {
+                returnRequest: {
+                    status: order.customerReturnRequest.status,
+                    reason: order.customerReturnRequest.reason || null,
+                    requestedAt: order.customerReturnRequest.requestedAt || null,
+                    resolvedAt: order.customerReturnRequest.resolvedAt || null,
+                    resolutionNote: order.customerReturnRequest.resolutionNote || null,
+                    reverseAwb: order.customerReturnRequest.reverseAwb || null,
                 },
             }
             : {}),
