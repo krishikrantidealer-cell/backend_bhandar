@@ -52,9 +52,9 @@ const CheckoutQuoteSchema = new mongoose.Schema({
     shipping: {
         provider: { type: String, required: true, trim: true, maxlength: 64 },
         carrier: { type: String, default: null, trim: true, maxlength: 120 },
-        serviceable: { type: Boolean, required: true },
-        deliveryCharges: { type: Number, required: true, min: 0 },
-        codCharges: { type: Number, required: true, min: 0 },
+        serviceable: { type: Boolean, default: null },
+        deliveryCharges: { type: Number, default: null, min: 0 },
+        codCharges: { type: Number, default: null, min: 0 },
         estimatedDays: { type: Number, default: null, min: 0 },
     },
     packageSummary: {

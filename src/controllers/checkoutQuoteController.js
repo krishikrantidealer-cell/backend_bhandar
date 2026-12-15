@@ -2,7 +2,7 @@ const crypto = require("crypto");
 const Cart = require("../models/Cart");
 const Customer = require("../models/Customer");
 const CheckoutQuote = require("../models/CheckoutQuote");
-const { getShippingQuote } = require("../services/shippingQuoteService");
+const { getCheckoutShippingQuote } = require("../services/shippingQuoteService");
 const {
     orderError,
     normalizedCheckoutLines,
@@ -97,7 +97,7 @@ const createCheckoutQuote = async (req, res, next) => {
             preQuote = await calculateOrderTotals(lines, couponCode, null, paymentType, percentage);
         }
 
-        const shipping = await getShippingQuote({
+        const shipping = await getCheckoutShippingQuote({
             pincode: shippingAddress.pincode,
             city: shippingAddress.city,
             state: shippingAddress.state,
@@ -149,8 +149,8 @@ const createCheckoutQuote = async (req, res, next) => {
                 codDue: calculated.codDue,
             },
             providerCosts: {
-                deliveryCharges: calculated.providerDeliveryCost,
-                codCharges: calculated.providerCodCost,
+                deliveryCharges: shipping.deliveryCharges === null ? null : calculated.providerDeliveryCost,
+                codCharges: shipping.codCharges === null ? null : calculated.providerCodCost,
             },
             policySnapshot: calculated.policySnapshot,
             shipping: {

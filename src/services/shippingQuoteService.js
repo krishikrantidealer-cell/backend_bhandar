@@ -84,8 +84,21 @@ async function getShippingQuote(request, overrideProvider = null) {
     return normalizeQuoteResult(raw);
 }
 
+// Customer delivery and COD fees are waived at checkout. An unavailable
+// configuration must not prevent ordering solely to obtain an internal cost.
+// Keep the estimate and serviceability unknown until the provider supplies them.
+async function getCheckoutShippingQuote(request) {
+    const status = require("../config/runtimeConfig").getShippingQuoteStatus(process.env);
+    if (!configuredProvider && status.provider === "none") {
+        return { provider: "UNQUOTED", carrier: null, serviceable: null,
+            deliveryCharges: null, codCharges: null, estimatedDays: null };
+    }
+    return getShippingQuote(request);
+}
+
 module.exports = {
     getShippingQuote,
+    getCheckoutShippingQuote,
     setShippingQuoteProvider,
     resetShippingQuoteProvider,
 };

@@ -794,7 +794,8 @@ const createRazorpayOrder = async (req, res, next) => {
                     payment.provider = "RAZORPAY";
                     const order = new Order({ orderNumber, customerId, idempotencyKey, checkoutMode: input.checkoutMode, customerSnapshot: customerSnapshotFrom(owner),
                         shippingAddress, billingAddress, items, packageSummary: calculated.packageSummary, coupon: calculated.couponSnapshot,
-                        financialSummary: buildFinancialSummary(calculated, paymentType),
+                        financialSummary: buildFinancialSummary(quote?.shipping?.provider === "UNQUOTED"
+                            ? { ...calculated, providerDeliveryCost: null, providerCodCost: null } : calculated, paymentType),
                         pricingPolicySnapshot: calculated.policySnapshot,
                         payment, overallStatus: "PENDING",
                         checkoutNote: input.note, notes: input.note, placedAt: now, stockReserved: true, inventoryReservationStatus: "reserved",
@@ -1064,7 +1065,8 @@ const createOrder = async (req, res, next) => {
                     const created = new Order({ orderNumber, customerId, idempotencyKey, checkoutMode: input.checkoutMode,
                         customerSnapshot: customerSnapshotFrom(customer), shippingAddress, billingAddress, items, packageSummary: calculated.packageSummary,
                         coupon: calculated.couponSnapshot,
-                        financialSummary: buildFinancialSummary(calculated, "COD"),
+                        financialSummary: buildFinancialSummary(quote?.shipping?.provider === "UNQUOTED"
+                            ? { ...calculated, providerDeliveryCost: null, providerCodCost: null } : calculated, "COD"),
                         pricingPolicySnapshot: calculated.policySnapshot,
                         payment: buildPaymentSnapshot(calculated), overallStatus: "CONFIRMED", velocityDispatch: { state: "PENDING" }, checkoutNote: input.note, notes: input.note,
                         placedAt: now, stockReserved: true, inventoryReservationStatus: "confirmed",
