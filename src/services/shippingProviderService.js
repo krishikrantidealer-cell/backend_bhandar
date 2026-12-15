@@ -14,6 +14,24 @@ function velocityConfig(env) {
     return velocity;
 }
 
+// Provider messages can contain customer addresses, phone numbers or tokens.
+// Reduce validation responses to a fixed set of diagnostic codes before logging.
+function velocityRejectionCode(body) {
+    const details = body && typeof body === "object"
+        ? [body.message, body.error, body.errors, body.detail, body.details] : [];
+    const text = JSON.stringify(details).toLowerCase().slice(0, 12000);
+    if (/duplicate|already exists|already created|order.*already/.test(text)) return "VELOCITY_REJECTED_DUPLICATE";
+    if (/warehouse/.test(text)) return "VELOCITY_REJECTED_WAREHOUSE";
+    if (/pickup.location/.test(text)) return "VELOCITY_REJECTED_PICKUP";
+    if (/pincode|postal.code|postcode/.test(text)) return "VELOCITY_REJECTED_PINCODE";
+    if (/phone|mobile/.test(text)) return "VELOCITY_REJECTED_PHONE";
+    if (/weight|breadth|length|height|dimension/.test(text)) return "VELOCITY_REJECTED_PACKAGE";
+    if (/cod_collectible|payment.method|sub_total|shipping.charges/.test(text)) return "VELOCITY_REJECTED_PAYMENT";
+    if (/order.items|sku|selling.price/.test(text)) return "VELOCITY_REJECTED_ITEMS";
+    if (/address|billing|shipping.city|shipping.state/.test(text)) return "VELOCITY_REJECTED_ADDRESS";
+    return "SHIPPING_PROVIDER_REJECTED";
+}
+
 async function velocityAuthorizedJson(config, path, options = {}, operation = "request") {
     const transport = getVelocityTransport();
     let response;
@@ -39,14 +57,12 @@ async function velocityAuthorizedJson(config, path, options = {}, operation = "r
         throw providerError("Velocity returned a temporary error; check the order in Velocity", 503, "SHIPPING_PROVIDER_UNCERTAIN");
     }
     const body = await response.json().catch(() => null);
-    if (!response.ok) {
-        const providerMessage = typeof body?.message === "string"
-            ? body.message.replace(/[\r\n\t]+/g, " ").slice(0, 300)
-            : "Velocity rejected the shipment request";
+    if (!response.ok || body?.status === 0 || body?.status === false || body?.status === "0") {
+        const code = velocityRejectionCode(body);
         logger.warn("shipping.velocity_rejected", {
-            provider: "velocity", operation, status: response.status, providerMessage,
+            status: response.status, errorCode: code,
         });
-        throw providerError(providerMessage, 502, "SHIPPING_PROVIDER_REJECTED");
+        throw providerError("Velocity rejected the request. Check the recorded diagnostic code.", 502, code);
     }
     if (!body || typeof body !== "object") {
         throw providerError("Velocity returned an invalid response", 502, "SHIPPING_PROVIDER_INVALID");

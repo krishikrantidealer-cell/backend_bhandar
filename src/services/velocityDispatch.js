@@ -60,7 +60,7 @@ async function dispatchOrder(orderId) {
         $set: { velocityDispatch: { ...result, startedAt } },
         $inc: { version: 1 },
     });
-    if (result.errorCode) logger.warn("orders.velocity_dispatch_needs_review", { orderNumber: order.orderNumber, code: result.errorCode });
+    if (result.errorCode) logger.warn("orders.velocity_dispatch_needs_review", { errorCode: result.errorCode });
     void markOrdersChanged();
 }
 
