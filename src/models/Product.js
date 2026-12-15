@@ -32,6 +32,7 @@ const VariantSchema = new mongoose.Schema(
             unit: { type: String, enum: ["cm"], default: "cm" }
         }, { _id: false, strict: "throw" }) },
         displayRate: { type: Number, min: 0, required: true },
+        costPrice: { type: Number, min: 0, default: null, validate: value => value == null || Number.isFinite(value) },
         printedMrp: { type: Number, min: 0, required: true },
         gstPercentage: { type: Number, min: 0, max: 100, default: 0 },
         discountOnMrpRs: { type: Number, min: 0, default: 0 },

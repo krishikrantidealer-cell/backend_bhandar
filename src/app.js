@@ -24,7 +24,7 @@ const pricingPolicyRoutes = require("./routes/pricingPolicy");
 const { invalidatePublic } = require("./services/publicCache");
 const createPublicReadCapacity = require("./middleware/publicReadCapacity");
 const { handleRazorpayWebhook } = require("./controllers/orderController");
-const { handleShiprocketWebhook, handleVelocityWebhook } = require("./controllers/shipmentController");
+const { handleVelocityWebhook } = require("./controllers/shipmentController");
 const { getShippingQuoteStatus, getShippingOperationsStatus, getRazorpayStatus } = require("./config/runtimeConfig");
 const requestLogger = require("./middleware/requestLogger");
 const errorHandler = require("./middleware/errorHandler");
@@ -56,7 +56,11 @@ app.use(express.json({
 app.get("/api/openapi.json", (req, res) => res.json(openapi));
 
 app.use("/api", (req, res, next) => mongoose.connection.readyState === 1 ? next()
-    : res.status(503).json({ success: false, message: "Database service is temporarily unavailable" }));
+    : res.status(503).json({
+        success: false,
+        code: "DATABASE_UNAVAILABLE",
+        message: "Database service is temporarily unavailable",
+    }));
 app.use(createPublicReadCapacity());
 
 // ===== Routes =====
@@ -64,12 +68,12 @@ app.use([
     "/api/products", "/api/categories", "/api/customers", "/api/orders",
     "/api/coupons", "/api/banners", "/api/blogs", "/api/reviews",
     "/api/admin/storefront", "/api/admin/pricing-policy", "/api/auth/verify-otp",
-    "/api/webhooks/razorpay", "/api/webhooks/shiprocket", "/api/webhooks/velocity",
+    "/api/webhooks/razorpay", "/api/webhooks/velocity",
 ], notifyAfterWrite(markDashboardChanged));
 app.use(["/api/products", "/api/orders", "/api/webhooks/razorpay", "/api/categories", "/api/collections"],
     notifyAfterWrite(markProductsChanged));
 app.use(["/api/products", "/api/categories", "/api/collections"], notifyAfterWrite(markTaxonomyChanged));
-app.use(["/api/orders", "/api/webhooks/razorpay", "/api/webhooks/shiprocket", "/api/webhooks/velocity"], notifyAfterWrite(markOrdersChanged));
+app.use(["/api/orders", "/api/webhooks/razorpay", "/api/webhooks/velocity"], notifyAfterWrite(markOrdersChanged));
 app.use(["/api/customers", "/api/auth/verify-otp"], notifyAfterWrite(markCustomersChanged));
 app.use("/api/customers", (req, res, next) => {
     if (req.method === "DELETE") {
@@ -106,7 +110,6 @@ app.use("/api/checkout", checkoutPublicRoutes);
 app.use("/api/checkout", checkoutRoutes);
 app.use("/api/admin/pricing-policy", pricingPolicyRoutes);
 app.post("/api/webhooks/razorpay", handleRazorpayWebhook);
-app.post("/api/webhooks/shiprocket", handleShiprocketWebhook);
 app.post("/api/webhooks/velocity", handleVelocityWebhook);
 
 // ===== Health Check =====

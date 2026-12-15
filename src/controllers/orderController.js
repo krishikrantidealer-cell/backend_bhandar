@@ -19,6 +19,10 @@ const mongoose = require("mongoose");
 const crypto = require("crypto");
 const logger = require("../config/logger");
 const { markDashboardChanged, markProductsChanged, markOrdersChanged } = require("../services/dashboardUpdates");
+const { queueVelocityDispatch, canCancelUnshippedOrder } = require("../services/velocityDispatch");
+const ShipmentOperation = require("../models/ShipmentOperation");
+const { verifyVelocityOrderVoided, requestVelocityOrderCancellation } = require("../services/shippingProviderService");
+const { monitoringOrderStatusExpression, monitoringPaymentStatusExpression, adminOrderView, paymentStatus } = require("../services/orderMonitoring");
 const { invalidatePublic } = require("../services/publicCache");
 const {
     orderError,
@@ -266,6 +270,7 @@ async function settleRazorpayPayment(orderId, payment, eventId) {
             order.setPaymentStatus("captured", { remainingAmount: order.payment.codDue, paidPercentage, remainingPercentage: Math.max(0, 100 - paidPercentage) });
             order.items = order.items.map(item => ({ ...item, itemStatus: "CONFIRMED" }));
             order.setOverallStatus("CONFIRMED", { note: "Verified payment captured" });
+            order.velocityDispatch = { state: "PENDING" };
             const cart = order.checkoutMode === "BUY_NOW" ? null : await Cart.findOne({ customerId: order.customerId }).session(session);
             if (cart) {
                 const quantities = new Map(order.items.map(item => [String(item.productId) + ":" + String(item.variantId), item.quantity]));
@@ -300,6 +305,7 @@ async function settleRazorpayPayment(orderId, payment, eventId) {
             status: ["created", "authorized", "captured", "failed", "refunded"].includes(finalStatus) ? finalStatus : "captured",
         });
     }
+    if (result.order?.velocityDispatch?.state === "PENDING") await queueVelocityDispatch(orderId);
     return result;
 }
 
@@ -424,13 +430,14 @@ async function hydrateOrderImages(orders) {
 // Query params: ?page=1&limit=20&search=<text>&paymentStatus=<status>&fulfillmentStatus=<status>
 const getAllOrders = async (req, res, next) => {
     try {
-        const { page = 1, limit = 20, search, overallStatus, paymentStatus, paymentMethod, fulfillmentStatus, from, to } = req.query;
+        const { page = 1, limit = 20, search, orderStatus, paymentDisplayStatus, paymentMethod, from, to } = req.query;
 
         const filter = {};
-        if (overallStatus) filter.overallStatus = overallStatus.toUpperCase();
-        if (paymentStatus) filter["payment.status"] = String(paymentStatus).toLowerCase();
         if (paymentMethod) filter["payment.paymentType"] = String(paymentMethod).toUpperCase();
-        if (fulfillmentStatus) filter["fulfillments.status"] = String(fulfillmentStatus).toUpperCase();
+        const displayFilters = [];
+        if (orderStatus) displayFilters.push({ $eq: [monitoringOrderStatusExpression(), orderStatus.toUpperCase()] });
+        if (paymentDisplayStatus) displayFilters.push({ $eq: [monitoringPaymentStatusExpression(), paymentDisplayStatus.toUpperCase()] });
+        if (displayFilters.length) filter.$expr = { $and: displayFilters };
         if (from || to) {
             const parseDate = value => {
                 if (!value) return null;
@@ -518,7 +525,7 @@ const getAllOrders = async (req, res, next) => {
             limit: Number(limit),
             pages: Math.ceil(total / Number(limit)),
             summary,
-            data: orders
+            data: orders.map(adminOrderView)
         });
     } catch (error) {
         return next(error);
@@ -550,7 +557,7 @@ const getOrderById = async (req, res, next) => {
 
         await hydrateOrderImages(order);
 
-        res.json({ success: true, data: isAdmin ? order : customerOrderView(order) });
+        res.json({ success: true, data: isAdmin ? adminOrderView(order) : customerOrderView(order) });
     } catch (error) {
         return next(error);
     }
@@ -576,7 +583,14 @@ async function fetchCustomerOrderHistory(customer, query = {}) {
 
     await hydrateOrderImages(orders);
 
-    const visibleOrders = orders.map(customerOrderView);
+    const visibleOrders = orders.map(order => {
+        const view = customerOrderView(order);
+        const status = view.tracking?.status || "ORDER_PLACED";
+        const customerStatus = status === "CONFIRMED" ? "PROCESSING"
+            : status === "ORDER_PLACED" ? "PENDING"
+                : status;
+        return { ...view, customerDisplayStatus: customerStatus };
+    });
     return { success: true, total, count: total, page, limit, pages, data: visibleOrders, orders: visibleOrders };
 }
 
@@ -763,10 +777,11 @@ const createRazorpayOrder = async (req, res, next) => {
                         quote
                             ? {
                                 applyPolicyCharges: true,
+                                waiveCustomerDeliveryAndCodCharges: true,
                                 providerDeliveryCostPaise,
                                 providerCodCostPaise,
                             }
-                            : { applyPolicyCharges: true }
+                            : { applyPolicyCharges: true, waiveCustomerDeliveryAndCodCharges: true }
                     );
                     if (quote) assertQuoteLiveParity(quote, calculated);
                     if (moneyPaise(calculated.amountDue) < 100) throw orderError("Online advance must be at least INR 1 for Razorpay");
@@ -778,7 +793,7 @@ const createRazorpayOrder = async (req, res, next) => {
                     const payment = buildPaymentSnapshot(calculated);
                     payment.provider = "RAZORPAY";
                     const order = new Order({ orderNumber, customerId, idempotencyKey, checkoutMode: input.checkoutMode, customerSnapshot: customerSnapshotFrom(owner),
-                        shippingAddress, billingAddress, items, coupon: calculated.couponSnapshot,
+                        shippingAddress, billingAddress, items, packageSummary: calculated.packageSummary, coupon: calculated.couponSnapshot,
                         financialSummary: buildFinancialSummary(calculated, paymentType),
                         pricingPolicySnapshot: calculated.policySnapshot,
                         payment, overallStatus: "PENDING",
@@ -1034,10 +1049,11 @@ const createOrder = async (req, res, next) => {
                         quote
                             ? {
                                 applyPolicyCharges: true,
+                                waiveCustomerDeliveryAndCodCharges: true,
                                 providerDeliveryCostPaise,
                                 providerCodCostPaise,
                             }
-                            : { applyPolicyCharges: true }
+                            : { applyPolicyCharges: true, waiveCustomerDeliveryAndCodCharges: true }
                     );
                     if (quote) assertQuoteLiveParity(quote, calculated);
                     await adjustInventoryForLineItems(calculated.verifiedItems, -1, session);
@@ -1046,11 +1062,11 @@ const createOrder = async (req, res, next) => {
                     const items = calculated.verifiedItems.map((item, index) => ({ ...item,
                         itemOrderId: `${orderNumber}-${String(index + 1).padStart(3, "0")}`, itemStatus: "CONFIRMED" }));
                     const created = new Order({ orderNumber, customerId, idempotencyKey, checkoutMode: input.checkoutMode,
-                        customerSnapshot: customerSnapshotFrom(customer), shippingAddress, billingAddress, items,
+                        customerSnapshot: customerSnapshotFrom(customer), shippingAddress, billingAddress, items, packageSummary: calculated.packageSummary,
                         coupon: calculated.couponSnapshot,
                         financialSummary: buildFinancialSummary(calculated, "COD"),
                         pricingPolicySnapshot: calculated.policySnapshot,
-                        payment: buildPaymentSnapshot(calculated), overallStatus: "CONFIRMED", checkoutNote: input.note, notes: input.note,
+                        payment: buildPaymentSnapshot(calculated), overallStatus: "CONFIRMED", velocityDispatch: { state: "PENDING" }, checkoutNote: input.note, notes: input.note,
                         placedAt: now, stockReserved: true, inventoryReservationStatus: "confirmed",
                         statusHistory: [{ status: "CONFIRMED", itemOrderIds: items.map(item => item.itemOrderId), occurredAt: now, actor: "SYSTEM", note: "COD order confirmed" }] });
                     await created.save({ session });
@@ -1074,6 +1090,7 @@ const createOrder = async (req, res, next) => {
                 throw error;
             } finally { await session.endSession(); }
         }
+        await queueVelocityDispatch(order._id);
         const visible = customerOrderView(order);
         return res.status(201).json({ success: true, data: visible, order: visible, orderNumber: order.orderNumber, operation: { replayed } });
     } catch (error) {
@@ -1248,6 +1265,8 @@ function customerOrderView(order) {
     delete data.checkoutNote;
     delete data.idempotencyKey;
     delete data.checkoutGroupId;
+    delete data.velocityDispatch;
+    delete data.velocityReverseTracking;
     delete data.stockReserved;
     delete data.inventoryReservationStatus;
     delete data.inventoryReservationExpiresAt;
@@ -1263,6 +1282,7 @@ function customerOrderView(order) {
         if (event.note === "Internal notes updated") delete event.note;
     }
     for (const item of data.items || []) {
+        delete item.unitCostPrice;
         if (item.cancellation) delete item.cancellation.carrierVoidStatus;
         if (item.return) delete item.return.stockRestored;
     }
@@ -1284,6 +1304,7 @@ function customerOrderView(order) {
         }
     }
     data.tracking = buildCustomerTrackingView(order);
+    data.customerDisplayPaymentStatus = paymentStatus(order);
     delete data.trackingState;
     if (data.payment) {
         delete data.payment.providerOrderId;
@@ -1370,14 +1391,259 @@ function shipmentFor(itemOrderIds, value, now) {
         pickupConfirmedAt: now, lastTrackingUpdateAt: now, lastTrackingDescription: value.lastTrackingDescription || null, deliveredAt: null };
 }
 
-// POST /api/orders/:id/cancel (admin/support only). Customers never receive a cancellation route.
-const cancelOrderItems = async (req, res, next) => {
+// POST /api/orders/:id/cancel-request (customer only, owner-scoped, pre-pickup only)
+const requestOrderCancellation = async (req, res, next) => {
     try {
-        const reason = optionalReason(req.body?.reason);
+        const reason = optionalReason(req.body?.reason) || "Requested by customer";
+        const customer = req.user?.role === "customer" ? await Customer.findByAnyId(req.user.id) : null;
+        if (!customer) throw orderError("Customer account required", 403);
+        const customerIds = new Set(Customer.idValues(customer._id).map(String));
+
+        const initial = await Order.findOne(orderLookup(req.params.id)).lean();
+        if (!initial) throw orderError("Order not found", 404);
+        if (!customerIds.has(String(initial.customerId))) {
+            throw orderError("Forbidden: Access to this order is denied", 403);
+        }
+        if (initial.overallStatus === "CANCELLED") {
+            const existingOrder = await Order.findById(initial._id);
+            return res.json({
+                success: true,
+                data: customerOrderView(existingOrder),
+                cancellation: { state: "CANCELLED", message: "Order is already cancelled." },
+            });
+        }
+
+        const postPickupStatuses = ["SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED", "DELIVERY_ISSUE", "RETURN_TO_ORIGIN"];
+        const operations = await ShipmentOperation.find({ orderId: initial._id }).lean();
+        const hasPickedUpOp = operations.some(op =>
+            op.pickupStatus === "PICKED_UP" || postPickupStatuses.includes(op.trackingStatusCanonical));
+        if (postPickupStatuses.includes(initial.trackingState?.canonicalStatus) || hasPickedUpOp) {
+            throw orderError("This order has already been picked up or shipped and can no longer be cancelled.", 409, "ORDER_ALREADY_SHIPPED");
+        }
+
+        let verifiedVelocityOrderId;
+        if (["SUBMITTED", "CANCEL_REQUESTED"].includes(initial.velocityDispatch?.state) && initial.velocityDispatch?.providerOrderId) {
+            const request = await requestVelocityOrderCancellation(initial.orderNumber);
+            if (request.state === "REQUESTED" || request.state === "AWAITING_VELOCITY_NEW_CANCEL") {
+                const now = new Date();
+                const reqStatus = request.state === "REQUESTED" ? "CARRIER_CANCEL_REQUESTED" : "REQUESTED";
+                const updated = await Order.findOneAndUpdate({
+                    _id: initial._id,
+                    overallStatus: { $ne: "CANCELLED" },
+                    "velocityDispatch.state": { $in: ["SUBMITTED", "CANCEL_REQUESTED"] },
+                }, {
+                    $set: {
+                        "velocityDispatch.state": "CANCEL_REQUESTED",
+                        "velocityDispatch.cancelRequestedAt": initial.velocityDispatch.cancelRequestedAt || now,
+                        ...(request.awbs.length ? {
+                            "velocityDispatch.cancelRequestedAwbs": request.awbs,
+                            "velocityDispatch.cancelConfirmedAwbs": [],
+                        } : {}),
+                        customerCancellationRequest: {
+                            status: reqStatus,
+                            reason,
+                            requestedAt: initial.customerCancellationRequest?.requestedAt || now,
+                            resolvedAt: null,
+                            resolvedBy: null,
+                            resolutionNote: null,
+                        },
+                    },
+                    $inc: { version: 1 },
+                }, { new: true });
+                if (!updated) throw orderError("Order changed while cancellation was being requested. Refresh and try again.", 409, "ORDER_CHANGED_DURING_CANCELLATION");
+                void markOrdersChanged();
+                return res.status(202).json({
+                    success: true,
+                    data: customerOrderView(updated),
+                    cancellation: {
+                        state: reqStatus,
+                        message: request.state === "REQUESTED"
+                            ? "Cancellation request sent to Velocity and Admin. Your order will cancel once Velocity confirms."
+                            : "Cancellation request sent to our team. We will cancel your order before dispatch.",
+                    },
+                });
+            }
+            verifiedVelocityOrderId = initial.velocityDispatch.providerOrderId;
+        }
+
         const order = await paymentTransaction(async session => {
             const current = await Order.findOne(orderLookup(req.params.id)).session(session);
             if (!current) throw orderError("Order not found", 404);
-            const items = selectedItems(current, req.body?.itemOrderIds);
+            if (current.overallStatus === "CANCELLED") return current;
+            if (verifiedVelocityOrderId && ["SUBMITTED", "CANCEL_REQUESTED"].includes(current.velocityDispatch?.state)
+                && current.velocityDispatch.providerOrderId === verifiedVelocityOrderId) {
+                current.customerCancellationRequest = {
+                    status: "REQUESTED",
+                    reason,
+                    requestedAt: current.customerCancellationRequest?.requestedAt || new Date(),
+                    resolvedAt: null,
+                    resolvedBy: null,
+                    resolutionNote: null,
+                };
+                return finalizeVelocityPendingCancellation(current, session, new Date(), {
+                    cancelledBy: "CUSTOMER",
+                    reason,
+                    resolvedBy: "SYSTEM",
+                });
+            }
+            const currentOps = await ShipmentOperation.find({ orderId: current._id }).session(session).lean();
+            if (!canCancelUnshippedOrder(current, currentOps)) {
+                throw orderError("This order has entered the shipping flow and can no longer be cancelled.", 409, "ORDER_ALREADY_SHIPPED");
+            }
+            const items = current.items.filter(item => item.itemStatus !== "CANCELLED");
+            if (items.some(item => !["PENDING", "CONFIRMED"].includes(item.itemStatus))) {
+                throw orderError("Only unshipped order items can be cancelled", 409, "ORDER_ALREADY_SHIPPED");
+            }
+            if (!["reserved", "confirmed"].includes(current.inventoryReservationStatus)) {
+                throw orderError("Order inventory is not cancellable", 409);
+            }
+            await adjustInventoryForLineItems(items, 1, session);
+            const now = new Date();
+            const ids = new Set(items.map(item => item.itemOrderId));
+            current.items = current.items.map(item => !ids.has(item.itemOrderId) ? item : {
+                ...plain(item),
+                itemStatus: "CANCELLED",
+                cancellation: {
+                    ...plain(item.cancellation),
+                    status: "CANCELLED",
+                    cancelledBy: "CUSTOMER",
+                    reason,
+                    requestedAt: now,
+                    cancelledAt: now,
+                    carrierVoidStatus: "NOT_REQUIRED",
+                },
+            });
+            current.customerCancellationRequest = {
+                status: "APPROVED",
+                reason,
+                requestedAt: current.customerCancellationRequest?.requestedAt || now,
+                resolvedAt: now,
+                resolvedBy: "SYSTEM",
+                resolutionNote: "Cancelled before dispatch",
+            };
+            refreshAfterCancellation(current);
+            if (current.items.every(isCancelledLine)) {
+                current.cancelledAt = now;
+                current.stockReserved = false;
+                current.inventoryReservationStatus = "released";
+                current.inventoryReservationReleasedAt = now;
+            }
+            current.fulfillments = current.fulfillments.map(group => {
+                if (group.status !== "CONFIRMED" || !group.itemOrderIds.some(id => ids.has(id))) return group;
+                const remaining = group.itemOrderIds.filter(id => !ids.has(id));
+                return remaining.length ? { ...plain(group), itemOrderIds: remaining } : { ...plain(group), status: "CANCELLED" };
+            });
+            current.setOverallStatus(derivedOrderStatus(current), {
+                actor: "CUSTOMER",
+                itemOrderIds: [...ids],
+                note: reason,
+            });
+            applyCanonicalTrackingUpdate(current, "CANCELLED", { occurredAt: now });
+            await current.save({ session });
+            return current;
+        });
+
+        void markOrdersChanged();
+        void markProductsChanged();
+        void markDashboardChanged();
+        return res.json({
+            success: true,
+            data: customerOrderView(order),
+            cancellation: { state: "CANCELLED", message: "Order cancelled successfully." },
+        });
+    } catch (error) {
+        if (error?.code && (error?.statusCode || error?.status)) {
+            return res.status(error.statusCode || error.status).json({
+                success: false,
+                code: error.code,
+                message: error.message,
+                requestId: req.requestId,
+            });
+        }
+        return next(error);
+    }
+};
+
+// POST /api/orders/:id/cancel (admin only).
+const cancelOrderItems = async (req, res, next) => {
+    try {
+        if (req.body?.itemOrderIds !== undefined) throw orderError("This action cancels the entire order", 400, "FULL_ORDER_CANCELLATION_ONLY");
+        const reason = optionalReason(req.body?.reason);
+        const initial = await Order.findOne(orderLookup(req.params.id)).select("orderNumber velocityDispatch overallStatus trackingState.canonicalStatus customerCancellationRequest").lean();
+        if (!initial) throw orderError("Order not found", 404);
+        if (["SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED", "DELIVERY_ISSUE", "RETURN_TO_ORIGIN"]
+            .includes(initial.trackingState?.canonicalStatus)) {
+            throw orderError("This order has entered the shipped or delivery flow and can no longer be cancelled by Admin", 409, "ORDER_CANCELLATION_NOT_AVAILABLE");
+        }
+        let verifiedVelocityOrderId;
+        if (initial.overallStatus !== "CANCELLED" && ["SUBMITTED", "CANCEL_REQUESTED"].includes(initial.velocityDispatch?.state)) {
+            if (initial.velocityDispatch.state === "SUBMITTED") {
+                const request = await requestVelocityOrderCancellation(initial.orderNumber);
+                if (request.state === "REQUESTED" || request.state === "AWAITING_VELOCITY_NEW_CANCEL") {
+                    const pendingOrder = await Order.findOneAndUpdate({
+                        _id: initial._id,
+                        overallStatus: { $ne: "CANCELLED" },
+                        "velocityDispatch.state": "SUBMITTED",
+                    }, {
+                        $set: {
+                            "velocityDispatch.state": "CANCEL_REQUESTED",
+                            "velocityDispatch.cancelRequestedAt": new Date(),
+                            "velocityDispatch.cancelRequestedAwbs": request.awbs,
+                            "velocityDispatch.cancelConfirmedAwbs": [],
+                        },
+                        $inc: { version: 1 },
+                    }, { new: true });
+                    if (!pendingOrder) throw orderError("Order changed while cancellation was being requested. Refresh and try again.", 409, "ORDER_CHANGED_DURING_CANCELLATION");
+                    void markOrdersChanged();
+                    return res.status(202).json({
+                        success: true,
+                        data: pendingOrder,
+                        cancellation: { state: request.state, message: request.providerMessage },
+                    });
+                }
+                verifiedVelocityOrderId = initial.velocityDispatch.providerOrderId;
+            } else {
+                const request = await requestVelocityOrderCancellation(initial.orderNumber);
+                if (request.state !== "VOIDED") {
+                    const updateFields = {};
+                    if (request.state === "REQUESTED" && request.awbs.length) {
+                        updateFields["velocityDispatch.cancelRequestedAwbs"] = request.awbs;
+                        updateFields["velocityDispatch.cancelConfirmedAwbs"] = [];
+                    }
+                    const pendingOrder = Object.keys(updateFields).length
+                        ? await Order.findByIdAndUpdate(initial._id, { $set: updateFields, $inc: { version: 1 } }, { new: true }).lean()
+                        : await Order.findOne(orderLookup(req.params.id)).lean();
+                    return res.status(202).json({
+                        success: true,
+                        data: pendingOrder,
+                        cancellation: {
+                            state: request.state,
+                            message: request.state === "AWAITING_VELOCITY_NEW_CANCEL"
+                                ? request.providerMessage
+                                : "Velocity is still processing the cancellation. Bhandar will update when Velocity confirms it.",
+                        },
+                    });
+                }
+                verifiedVelocityOrderId = initial.velocityDispatch.providerOrderId;
+            }
+        }
+        const order = await paymentTransaction(async session => {
+            const current = await Order.findOne(orderLookup(req.params.id)).session(session);
+            if (!current) throw orderError("Order not found", 404);
+            if (current.overallStatus === "CANCELLED") return current;
+            if (verifiedVelocityOrderId && current.velocityDispatch?.state === "CANCEL_REQUESTED"
+                && current.velocityDispatch.providerOrderId === verifiedVelocityOrderId) {
+                return finalizeVelocityPendingCancellation(current, session);
+            }
+            if (verifiedVelocityOrderId && ["SUBMITTED", "CANCEL_REQUESTED"].includes(current.velocityDispatch?.state)
+                && current.velocityDispatch.providerOrderId === verifiedVelocityOrderId) {
+                current.velocityDispatch.state = "VOIDED";
+            }
+            const operations = await ShipmentOperation.find({ orderId: current._id }).session(session).lean();
+            if (!canCancelUnshippedOrder(current, operations)) {
+                throw orderError("This order has been handed to Velocity or already has a picked-up shipment", 409, "ORDER_CANCELLATION_NOT_AVAILABLE");
+            }
+            const items = current.items.filter(item => item.itemStatus !== "CANCELLED");
             if (items.some(item => !["PENDING", "CONFIRMED"].includes(item.itemStatus))) throw orderError("Only unshipped order items can be cancelled", 409);
             if (!["reserved", "confirmed"].includes(current.inventoryReservationStatus)) throw orderError("Order inventory is not cancellable", 409);
             if (current.inventoryReservationStatus === "reserved"
@@ -1389,7 +1655,7 @@ const cancelOrderItems = async (req, res, next) => {
             const ids = new Set(items.map(item => item.itemOrderId));
             current.items = current.items.map(item => !ids.has(item.itemOrderId) ? item : {
                 ...plain(item), itemStatus: "CANCELLED", cancellation: { ...plain(item.cancellation), status: "CANCELLED",
-                    cancelledBy: "ADMIN", reason: reason || "Cancelled by support", requestedAt: now, cancelledAt: now,
+                    cancelledBy: "ADMIN", reason: reason || "Cancelled by Admin", requestedAt: now, cancelledAt: now,
                     carrierVoidStatus: "NOT_REQUIRED" }
             });
             refreshAfterCancellation(current);
@@ -1399,21 +1665,91 @@ const cancelOrderItems = async (req, res, next) => {
                 current.stockReserved = false;
                 current.inventoryReservationStatus = "released";
                 current.inventoryReservationReleasedAt = now;
-                if (current.payment.status !== "captured" && current.payment.status !== "refunded") current.setPaymentStatus("failed");
             }
             current.fulfillments = current.fulfillments.map(group => {
                 if (group.status !== "CONFIRMED" || !group.itemOrderIds.some(id => ids.has(id))) return group;
                 const remaining = group.itemOrderIds.filter(id => !ids.has(id));
                 return remaining.length ? { ...plain(group), itemOrderIds: remaining } : { ...plain(group), status: "CANCELLED" };
             });
+            if (current.customerCancellationRequest?.status && ["REQUESTED", "CARRIER_CANCEL_REQUESTED"].includes(current.customerCancellationRequest.status)) {
+                current.customerCancellationRequest.status = "APPROVED";
+                current.customerCancellationRequest.resolvedAt = now;
+                current.customerCancellationRequest.resolvedBy = "ADMIN";
+                current.customerCancellationRequest.resolutionNote = reason || "Approved by Admin";
+            }
             current.setOverallStatus(derivedOrderStatus(current), { actor: "ADMIN", adminId: req.user.id, itemOrderIds: [...ids], note: reason || "Order item cancellation approved" });
+            applyCanonicalTrackingUpdate(current, "CANCELLED", { occurredAt: now });
             await current.save({ session });
             return current;
         });
-        await hydrateOrderImages(order);
-        return res.json({ success: true, data: order, order });
-    } catch (error) { return next(error); }
+        void markOrdersChanged();
+        void markProductsChanged();
+        void markDashboardChanged();
+        return res.json({ success: true, data: order });
+    } catch (error) {
+        if (error?.code && (error?.statusCode || error?.status)) {
+            return res.status(error.statusCode || error.status).json({
+                success: false,
+                code: error.code,
+                message: error.message,
+                requestId: req.requestId,
+            });
+        }
+        return next(error);
+    }
 };
+
+async function finalizeVelocityPendingCancellation(order, session, occurredAt = new Date(), { cancelledBy, reason, resolvedBy = "SYSTEM" } = {}) {
+    if (!order || order.overallStatus === "CANCELLED") return order;
+    const items = order.items.filter(item => item.itemStatus !== "CANCELLED");
+    if (!items.length || items.some(item => !["PENDING", "CONFIRMED"].includes(item.itemStatus))) {
+        throw orderError("Velocity cancellation cannot be applied to an order that has already shipped", 409, "ORDER_CANCELLATION_NOT_AVAILABLE");
+    }
+    if (!["reserved", "confirmed"].includes(order.inventoryReservationStatus)) {
+        throw orderError("Order inventory is not cancellable", 409, "ORDER_CANCELLATION_NOT_AVAILABLE");
+    }
+    await adjustInventoryForLineItems(items, 1, session);
+    const hasCustomerRequest = ["REQUESTED", "CARRIER_CANCEL_REQUESTED"].includes(order.customerCancellationRequest?.status);
+    const actor = cancelledBy || (hasCustomerRequest ? "CUSTOMER" : "ADMIN");
+    const cancelReason = reason || order.customerCancellationRequest?.reason || "Cancelled before pickup";
+    const ids = new Set(items.map(item => item.itemOrderId));
+    order.items = order.items.map(item => !ids.has(item.itemOrderId) ? item : {
+        ...plain(item), itemStatus: "CANCELLED", cancellation: {
+            ...plain(item.cancellation), status: "CANCELLED", cancelledBy: actor,
+            reason: cancelReason, requestedAt: order.velocityDispatch?.cancelRequestedAt || occurredAt,
+            cancelledAt: occurredAt, carrierVoidStatus: "VOIDED",
+        },
+    });
+    if (order.velocityDispatch) {
+        order.velocityDispatch.state = "VOIDED";
+        order.velocityDispatch.cancelRequestedAwbs = undefined;
+        order.velocityDispatch.cancelConfirmedAwbs = undefined;
+    }
+    if (hasCustomerRequest) {
+        order.customerCancellationRequest.status = "APPROVED";
+        order.customerCancellationRequest.resolvedAt = occurredAt;
+        order.customerCancellationRequest.resolvedBy = resolvedBy;
+        order.customerCancellationRequest.resolutionNote = "Confirmed cancelled in Velocity";
+    }
+    refreshAfterCancellation(order);
+    if (order.items.every(isCancelledLine)) {
+        order.cancelledAt = occurredAt;
+        order.stockReserved = false;
+        order.inventoryReservationStatus = "released";
+        order.inventoryReservationReleasedAt = occurredAt;
+    }
+    order.fulfillments = order.fulfillments.map(group => {
+        if (group.status !== "CONFIRMED" || !group.itemOrderIds.some(id => ids.has(id))) return group;
+        const remaining = group.itemOrderIds.filter(id => !ids.has(id));
+        return remaining.length ? { ...plain(group), itemOrderIds: remaining } : { ...plain(group), status: "CANCELLED" };
+    });
+    order.setOverallStatus(derivedOrderStatus(order), {
+        actor: "SYSTEM", itemOrderIds: [...ids], note: "Velocity confirmed cancellation before courier assignment",
+    });
+    applyCanonicalTrackingUpdate(order, "CANCELLED", { occurredAt, rawStatus: "cancelled" });
+    await order.save({ session });
+    return order;
+}
 
 // POST /api/orders/:id/returns (admin/support only). REQUEST, RECEIVE and REJECT are explicit state transitions.
 const manageOrderReturn = async (req, res, next) => {
@@ -1634,6 +1970,8 @@ const updateOrderNotes = async (req, res, next) => {
 module.exports = {
     getAllOrders,
     getOrderById,
+    cancelOrderItems,
+    requestOrderCancellation,
     getMyOrders,
     getOrdersByCustomer,
     createOrder,
@@ -1649,6 +1987,7 @@ module.exports = {
     buildPaymentSnapshot,
     validRazorpaySignature,
     checkoutAddress,
-    allocatePaise
+    allocatePaise,
+    finalizeVelocityPendingCancellation,
 };
 

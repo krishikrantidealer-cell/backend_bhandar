@@ -20,16 +20,18 @@ test('invalid dates, ranges and injection-shaped inputs are rejected before quer
     {period: 'custom', from: '2020-01-01', to: '2026-11-29'},
     {period: 'custom', from: '2026-12-01', to: '2026-12-02'},
     {from: '2026-01-01'}, {search: {$ne: ''}}, {page: '-1'}, {page: '1.5'},
-    {page: '100000'}, {status: 'madeup'}, {stock: 'negative'}, {attention: 'fake'}, {search: 'a'.repeat(101)}, {unknown: 'x'}
+    {page: '100000'}, {status: 'madeup'}, {status: 'CONFIRMED'}, {stock: 'negative'}, {attention: 'RETURN_REQUESTED'}, {search: 'a'.repeat(101)}, {unknown: 'x'}
   ]) assert.throws(() => parseDashboardQuery(query, now), e => e.code === 'REQUEST_VALIDATION');
+  assert.equal(parseDashboardQuery({status: 'PROCESSING'}, now).status, 'PROCESSING');
   let error;
   await getDashboardStats({query: {page: '0'}}, {set() {}, json() { assert.fail('must not succeed'); }}, e => {error = e;});
   assert.equal(error.code, 'REQUEST_VALIDATION');
 });
-test('order rows expose safe operational fields and keep payment status distinct', () => {
-  const row = orderRow({_id: '1', orderNumber: 'KB-1', overallStatus: 'HOLD', customerSnapshot: {firstName: 'Asha', lastName: 'Patel', phoneNumber: '123', email: 'private'}, financialSummary: {currentOrderTotal: 100}, payment: {status: 'captured', paymentType: 'PARTIAL', providerPaymentId: 'secret'}, items: [{itemStatus: 'RETURN_REQUESTED', return: {status: 'REQUESTED'}}]});
+test('order rows expose the canonical order status and exclude removed return workflows', () => {
+  const row = orderRow({_id: '1', orderNumber: 'KB-1', overallStatus: 'CONFIRMED', trackingState: {canonicalStatus: 'SHIPPED'}, customerSnapshot: {firstName: 'Asha', lastName: 'Patel', phoneNumber: '123', email: 'private'}, financialSummary: {currentOrderTotal: 100}, payment: {status: 'captured', paymentType: 'PARTIAL', providerPaymentId: 'secret'}, items: [{itemStatus: 'CONFIRMED'}]});
   assert.equal(row.customerName, 'Asha Patel'); assert.equal(row.paymentType, 'PARTIAL');
-  assert.equal(row.pendingReturnItems, 1); assert.equal(row.attentionReason, 'HOLD');
+  assert.equal(row.status, 'SHIPPED'); assert.equal(row.attentionReason, 'PENDING_FULFILLMENT');
+  assert.equal(row.pendingReturnItems, undefined);
   assert.equal(row.providerPaymentId, undefined); assert.equal(row.email, undefined);
   assert.equal(orderRow({_id: '2', overallStatus: 'DELIVERED', items: [{itemStatus: 'DELIVERED'}]}).attentionReason, '');
 });

@@ -26,7 +26,7 @@ const CustomerSnapshotSchema = new mongoose.Schema({
 
 const CancellationSchema = new mongoose.Schema({
     status: { type: String, enum: ["NOT_REQUESTED", "CANCELLED"], default: "NOT_REQUESTED" },
-    cancelledBy: { type: String, enum: ["ADMIN", "SYSTEM"], default: null },
+    cancelledBy: { type: String, enum: ["CUSTOMER", "ADMIN", "SYSTEM"], default: null },
     reason: { type: String, default: null, trim: true, maxlength: 1000 },
     requestedAt: { type: Date, default: null },
     cancelledAt: { type: Date, default: null },
@@ -72,6 +72,7 @@ const OrderItemSchema = new mongoose.Schema({
     discountAmount: money,
     discountPercentage: { type: Number, required: true, min: 0, max: 100 },
     unitPrice: money,
+    unitCostPrice: { ...money, required: false, default: null },
     taxAmount: money,
     lineTotal: money,
     advanceAllocatedAtCheckout: { ...money, default: 0 },
@@ -255,6 +256,23 @@ const TrackingStateSchema = new mongoose.Schema({
     timeline: { type: [TrackingTimelineEntrySchema], default: [] },
 }, { _id: false, strict: "throw" });
 
+const PackageSummarySchema = new mongoose.Schema({
+    totalWeightGrams: { type: Number, min: 0, default: 0 },
+    hasCompleteMeasurements: { type: Boolean, default: false },
+    totalUnits: { type: Number, min: 0, default: 0 },
+    packageDimensions: {
+        length: { type: Number, min: 0, default: null },
+        width: { type: Number, min: 0, default: null },
+        height: { type: Number, min: 0, default: null },
+    },
+    singleItemDimensions: {
+        length: { type: Number, min: 0, default: null },
+        width: { type: Number, min: 0, default: null },
+        height: { type: Number, min: 0, default: null },
+    },
+    packageHash: { type: String, default: "", trim: true, maxlength: 128 },
+}, { _id: false, strict: "throw" });
+
 const OrderSchema = new mongoose.Schema({
     schemaVersion: { type: Number, enum: [3], default: 3 },
     orderNumber: { type: String, required: true, trim: true, immutable: true, maxlength: 100 },
@@ -270,6 +288,7 @@ const OrderSchema = new mongoose.Schema({
     shippingAddress: { type: OrderAddressSchema, required: true },
     billingAddress: { type: OrderAddressSchema, required: true },
     items: { type: [OrderItemSchema], required: true, validate: value => Array.isArray(value) && value.length > 0 },
+    packageSummary: { type: PackageSummarySchema, default: undefined },
     fulfillments: { type: [FulfillmentSchema], default: [] },
     trackingState: { type: TrackingStateSchema, default: () => ({}) },
     financialSummary: { type: FinancialSummarySchema, required: true },
@@ -277,6 +296,38 @@ const OrderSchema = new mongoose.Schema({
     coupon: { type: CouponSnapshotSchema, default: null },
     payment: { type: PaymentSchema, required: true },
     overallStatus: { type: String, enum: ORDER_STATUSES, required: true, default: "PENDING", index: true },
+    velocityDispatch: {
+        type: new mongoose.Schema({
+            state: { type: String, enum: ["PENDING", "SENDING", "SUBMITTED", "NEEDS_REVIEW", "CANCEL_REQUESTED", "VOIDED"], required: true },
+            startedAt: Date,
+            cancelRequestedAt: Date,
+            cancelRequestedAwbs: { type: [String], default: undefined },
+            cancelConfirmedAwbs: { type: [String], default: undefined },
+            providerOrderId: String,
+            providerShipmentId: String,
+            errorCode: String,
+        }, { _id: false, strict: "throw" }),
+        default: undefined,
+    },
+    velocityReverseTracking: {
+        type: new mongoose.Schema({ kind: String, status: String, occurredAt: Date }, { _id: false, strict: "throw" }),
+        default: undefined,
+    },
+    customerCancellationRequest: {
+        type: new mongoose.Schema({
+            status: {
+                type: String,
+                enum: ["NONE", "REQUESTED", "CARRIER_CANCEL_REQUESTED", "APPROVED", "REJECTED"],
+                default: "NONE",
+            },
+            reason: { type: String, default: null, trim: true, maxlength: 500 },
+            requestedAt: { type: Date, default: null },
+            resolvedAt: { type: Date, default: null },
+            resolvedBy: { type: String, enum: ["SYSTEM", "ADMIN"], default: null },
+            resolutionNote: { type: String, default: null, trim: true, maxlength: 500 },
+        }, { _id: false, strict: "throw" }),
+        default: undefined,
+    },
     statusHistory: { type: [StatusHistorySchema], required: true, validate: value => Array.isArray(value) && value.length > 0 },
     checkoutNote: { type: String, trim: true, maxlength: 500, immutable: true },
     notes: { type: String, default: "", trim: true, maxlength: 2000 },

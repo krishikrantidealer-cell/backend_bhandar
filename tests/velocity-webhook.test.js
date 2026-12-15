@@ -54,7 +54,10 @@ test("an unmatched Velocity AWB never updates a replacement shipment or its orde
     t.mock.method(Event, "findById", () => ({ session: async () => event }));
     t.mock.method(mongoose.connection, "transaction", async run => run(session));
     t.mock.method(ShipmentOperation, "find", filter => {
-        assert.deepEqual(filter, { provider: "VELOCITY", awbCode: "AWB-old" });
+        assert.deepEqual(filter, {
+            provider: "VELOCITY",
+            awbCode: { $eq: "AWB-old", $type: "string", $gt: "" },
+        });
         return { limit: () => ({ session: async () => [] }) };
     });
     t.mock.method(Order, "findOne", () => assert.fail("Order number must not match a replacement"));
@@ -97,4 +100,103 @@ test("a signed cancellation updates the matched shipment and customer tracking",
     assert.equal(order.overallStatus, "CONFIRMED");
     const { buildCustomerTrackingView } = require("../src/services/orderTrackingService");
     assert.equal(buildCustomerTrackingView(order).label, "Shipment cancelled");
+});
+
+test("a signed Velocity assignment links an AWB to a handed-off order", async t => {
+    const session = {};
+    const event = { _id: "event", attempts: 1, status: "processing", save: async () => {} };
+    const order = {
+        _id: new mongoose.Types.ObjectId(), orderNumber: "ORDER-NEW", overallStatus: "CONFIRMED", inventoryReservationStatus: "confirmed",
+        items: [{ itemOrderId: "item-1", itemStatus: "CONFIRMED" }], fulfillments: [],
+        velocityDispatch: { state: "SUBMITTED", providerOrderId: "provider-order", providerShipmentId: "provider-shipment" },
+        setOverallStatus(status) { this.overallStatus = status; },
+        save: async () => {},
+    };
+    t.mock.method(Event, "findOne", async () => null);
+    t.mock.method(Event, "create", async () => event);
+    t.mock.method(Event, "findById", () => ({ session: async () => event }));
+    t.mock.method(mongoose.connection, "transaction", async run => run(session));
+    t.mock.method(ShipmentOperation, "find", () => ({ limit: () => ({ session: async () => [] }) }));
+    t.mock.method(ShipmentOperation, "exists", () => ({ session: async () => null }));
+    t.mock.method(ShipmentOperation.prototype, "save", async function (options) {
+        assert.equal(options.session, session);
+        assert.equal(this.bookingState, "BOOKED");
+        assert.equal(this.awbCode, "AWB-NEW");
+    });
+    t.mock.method(Order, "findOne", filter => {
+        assert.equal(filter.orderNumber, "ORDER-NEW");
+        return { session: async () => order };
+    });
+    const res = await deliver(t, { data: {
+        order_id: "provider-order", shipment_id: "provider-shipment", order_display_id: "ORDER-NEW",
+        tracking_number: "AWB-NEW", carrier_name: "Courier", shipment_type: "forward", status: "ready_for_pickup",
+    } });
+    assert.equal(res.statusCode, 200);
+    assert.equal(event.status, "processed");
+    assert.equal(order.trackingState.canonicalStatus, "PROCESSING");
+    const { buildCustomerTrackingView } = require("../src/services/orderTrackingService");
+    assert.deepEqual(buildCustomerTrackingView(order).shipments, [{ carrier: "Courier", trackingNumber: "AWB-NEW" }]);
+    const { adminOrderView } = require("../src/services/orderMonitoring");
+    order.payment = { status: "captured", paymentType: "PARTIAL", codDue: 500 };
+    order.toJSON = () => ({ orderNumber: order.orderNumber });
+    const monitoring = adminOrderView(order);
+    assert.equal(monitoring.adminOrderStatus, "SHIPPED");
+    assert.equal(monitoring.adminPaymentStatus, "PARTIALLY_PAID");
+    const { canCancelUnshippedOrder } = require("../src/services/velocityDispatch");
+    assert.equal(canCancelUnshippedOrder(order, [], { allowSubmitted: true }), true);
+});
+
+test("a signed Velocity rejection before AWB assignment cancels the order", async t => {
+    const Product = require("../src/models/Product");
+    const { buildCustomerTrackingView } = require("../src/services/orderTrackingService");
+    const session = {};
+    const variant = { _id: "variant-1", stock: 4 };
+    const event = { _id: "event", attempts: 1, status: "processing", save: async () => {} };
+    const order = {
+        _id: new mongoose.Types.ObjectId(), orderNumber: "ORDER-NEW", overallStatus: "CONFIRMED", inventoryReservationStatus: "confirmed",
+        items: [{ itemOrderId: "item-1", productId: "product-1", variantId: variant._id,
+            quantity: 1, itemStatus: "CONFIRMED", lineTotal: 330 }],
+        fulfillments: [],
+        payment: { paymentType: "COD", codDue: 330 },
+        financialSummary: { originalOrderTotal: 330 },
+        inventoryReservationStatus: "confirmed",
+        velocityDispatch: { state: "SUBMITTED", providerOrderId: "provider-order" },
+        setOverallStatus(status) { this.overallStatus = status; },
+        save: async function (options) {
+            assert.equal(options.session, session);
+            const cancellationSchema = Order.schema.path("items").schema.path("cancellation").schema;
+            assert.ok(cancellationSchema.path("carrierVoidStatus").enumValues.includes(this.items[0].cancellation.carrierVoidStatus));
+        },
+    };
+    t.mock.method(Event, "findOne", async () => null);
+    t.mock.method(Event, "create", async () => event);
+    t.mock.method(Event, "findById", () => ({ session: async () => event }));
+    t.mock.method(mongoose.connection, "transaction", async run => run(session));
+    t.mock.method(ShipmentOperation, "find", () => ({ limit: () => ({ session: async () => [] }) }));
+    t.mock.method(ShipmentOperation, "exists", () => ({ session: async () => null }));
+    t.mock.method(Order, "findOne", filter => {
+        if (filter["velocityDispatch.state"] === "CANCEL_REQUESTED") {
+            return { session: async () => null };
+        }
+        assert.equal(filter.orderNumber, order.orderNumber);
+        assert.equal(filter["velocityDispatch.providerOrderId"], "provider-order");
+        return { session: async () => order };
+    });
+    t.mock.method(Product, "findById", () => ({ session: async () => ({
+        variants: [variant],
+        markModified() {},
+        save: async options => assert.equal(options.session, session),
+    }) }));
+    const res = await deliver(t, { event: "status_change", data: {
+        order_id: "provider-order", order_display_id: order.orderNumber,
+        tracking_number: null, shipment_type: "forward", status: "rejected",
+    } });
+    assert.equal(res.statusCode, 200);
+    assert.equal(event.status, "processed");
+    assert.equal(event.orderId, order._id);
+    assert.equal(order.overallStatus, "CANCELLED");
+    assert.equal(buildCustomerTrackingView(order).status, "CANCELLED");
+    assert.equal(order.payment.codDue, 0);
+    assert.equal(order.financialSummary.originalOrderTotal, 330);
+    assert.equal(variant.stock, 5);
 });

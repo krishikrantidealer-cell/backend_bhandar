@@ -110,6 +110,7 @@ const createCheckoutQuote = async (req, res, next) => {
 
         const calculated = await calculateOrderTotals(lines, couponCode, null, paymentType, percentage, {
             applyPolicyCharges: true,
+            waiveCustomerDeliveryAndCodCharges: true,
             providerDeliveryCost: shipping.deliveryCharges,
             providerCodCost: shipping.codCharges,
         });

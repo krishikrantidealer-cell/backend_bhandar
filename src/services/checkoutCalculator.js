@@ -331,6 +331,13 @@ async function calculateOrderTotals(lineItemsInput, couponCodeInput, session = n
             : moneyPaise(options.codCharges ?? 0);
     }
 
+    // Delivery and COD are free to the customer. Provider costs remain captured
+    // separately above for internal carrier-cost and profit reporting.
+    if (options.waiveCustomerDeliveryAndCodCharges === true) {
+        deliveryChargesPaise = 0;
+        rawCodChargesPaise = 0;
+    }
+
     const effectiveCodChargesPaise = paymentType === "COD" ? rawCodChargesPaise : 0;
     const effectiveProviderCodCostPaise = paymentType === "COD" ? providerCodCostPaise : 0;
 
@@ -382,6 +389,7 @@ async function calculateOrderTotals(lineItemsInput, couponCodeInput, session = n
             discountAmount: unitSavingsPaise / 100,
             discountPercentage,
             unitPrice: Math.round(lineTotal / entry.quantity) / 100,
+            unitCostPrice: entry.variant.costPrice ?? null,
             taxAmount: taxAmount / 100,
             lineTotal: lineTotal / 100,
             advanceAllocatedAtCheckout: advances[index] / 100,
@@ -399,6 +407,13 @@ async function calculateOrderTotals(lineItemsInput, couponCodeInput, session = n
         return Number.isFinite(weight) && weight > 0
             && Number(dims.length) > 0 && Number(dims.width) > 0 && Number(dims.height) > 0;
     });
+    const packageDimensions = hasCompleteMeasurements ? {
+        // Initial packed-box estimate from product dimensions; dispatch can
+        // replace these with actual packed measurements in Velocity.
+        length: Math.max(...entries.map(entry => Number(entry.variant.dimensions.length))),
+        width: Math.max(...entries.map(entry => Number(entry.variant.dimensions.width))),
+        height: entries.reduce((sum, entry) => sum + Number(entry.variant.dimensions.height) * entry.quantity, 0),
+    } : null;
     const singleItemDimensions = entries.length === 1 && entries[0].quantity === 1 && hasCompleteMeasurements
         ? {
             length: Number(entries[0].variant.dimensions.length),
@@ -444,6 +459,7 @@ async function calculateOrderTotals(lineItemsInput, couponCodeInput, session = n
             totalWeightGrams: Math.round(totalWeightGrams * 100) / 100,
             hasCompleteMeasurements,
             totalUnits,
+            packageDimensions,
             singleItemDimensions,
             packageHash,
         },

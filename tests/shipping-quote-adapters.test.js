@@ -15,6 +15,7 @@ const {
     resetVelocityTransport,
 } = require("../src/services/velocityQuoteAdapter");
 const logger = require("../src/config/logger");
+const { getVelocityShipmentCharges, submitVelocityDispatchOrder, verifyVelocityUnassignedOrderVoided, requestVelocityPendingOrderCancellation } = require("../src/services/shippingProviderService");
 
 function jsonResponse(body, status = 200) {
     return new Response(JSON.stringify(body), {
@@ -22,6 +23,166 @@ function jsonResponse(body, status = 200) {
         headers: { "Content-Type": "application/json" },
     });
 }
+
+test("Dispatch handoff creates a New Velocity order without assigning an AWB", async t => {
+    t.after(resetVelocityTransport);
+    const calls = [];
+    setVelocityTransport(async (url, options) => {
+        calls.push(new URL(url).pathname);
+        const body = JSON.parse(options.body);
+        assert.equal(body.order_id, "ORDER-NEW");
+        assert.equal(body.payment_method, "COD");
+        assert.equal(body.cod_collectible, 750);
+        assert.equal(body.weight, 0.5);
+        assert.equal(body.length, 10);
+        assert.equal(body.breadth, 8);
+        assert.equal(body.height, 6);
+        return jsonResponse({ status: 1, payload: { order_id: "velocity-order", shipment_id: "pending-record", awb_generated: 0 } });
+    });
+    const addr = { firstName: "Test", city: "Test", state: "Test", country: "IN", pincode: "462039", phoneNumber: "1234567890" };
+    const result = await submitVelocityDispatchOrder({
+        orderNumber: "ORDER-NEW", placedAt: "2026-12-14T00:00:00Z", shippingAddress: addr, billingAddress: addr,
+        payment: { paymentType: "PARTIAL", codDue: 750 }, financialSummary: { codDue: 750, deliveryCharges: 0 },
+        packageSummary: { hasCompleteMeasurements: true, totalWeightGrams: 500, packageDimensions: { length: 10, width: 8, height: 6 } },
+        items: [{ variantSku: "SKU", quantity: 1, unitPrice: 1000, lineTotal: 1000 }],
+    }, { VELOCITY_API_TOKEN: "test", VELOCITY_PICKUP_PINCODE: "462039", VELOCITY_WAREHOUSE_ID: "test", VELOCITY_PICKUP_LOCATION: "Test" });
+    assert.deepEqual(calls, ["/custom/api/v1/forward-order"]);
+    assert.deepEqual(result, { providerOrderId: "velocity-order", providerShipmentId: "pending-record", autoAssigned: false });
+});
+
+test("Cancellation verification accepts rejected orders that retain their AWB and refuses assigned or missing orders", async t => {
+    t.after(resetVelocityTransport);
+    const env = { VELOCITY_API_TOKEN: "test", VELOCITY_PICKUP_PINCODE: "462039" };
+    const row = { status: "rejected", tracking_number: null, order: { display_id: "ORDER-NEW" } };
+    let records = [{ attributes: row }];
+    setVelocityTransport(async (url, options) => {
+        assert.equal(new URL(url).pathname, "/custom/api/v1/shipments");
+        assert.deepEqual(JSON.parse(options.body).order_display_id, ["ORDER-NEW"]);
+        return jsonResponse({ data: records });
+    });
+    assert.equal(await verifyVelocityUnassignedOrderVoided("ORDER-NEW", env), true);
+    row.tracking_number = "existing-AWB";
+    assert.equal(await verifyVelocityUnassignedOrderVoided("ORDER-NEW", env), true);
+    records = [];
+    assert.equal(await verifyVelocityUnassignedOrderVoided("ORDER-NEW", env), false);
+});
+
+test("Pending Velocity cancellation extracts exact-order AWBs and requests asynchronous cancellation", async t => {
+    t.after(resetVelocityTransport);
+    const calls = [];
+    setVelocityTransport(async (url, options) => {
+        const path = new URL(url).pathname;
+        calls.push({ path, body: JSON.parse(options.body) });
+        if (path.endsWith("/shipments")) {
+            return jsonResponse({ data: [
+                { attributes: { status: "pending", tracking_number: "AWB-123", order: { display_id: "ORDER-NEW" } } },
+                { attributes: { status: "pending", tracking_number: "OTHER-AWB", order: { display_id: "OTHER-ORDER" } } },
+            ] });
+        }
+        return jsonResponse({ message: "Bulk Shipment cancellation is in progress. Please wait for some time." });
+    });
+    const result = await requestVelocityPendingOrderCancellation("ORDER-NEW", {
+        VELOCITY_API_TOKEN: "test-token",
+        VELOCITY_PICKUP_PINCODE: "462039",
+    });
+    assert.deepEqual(calls, [
+        { path: "/custom/api/v1/shipments", body: { order_display_id: ["ORDER-NEW"], page: 1, per_page: 100, status: "pending" } },
+        { path: "/custom/api/v1/cancel-order", body: { awbs: ["AWB-123"] } },
+    ]);
+    assert.equal(result.state, "REQUESTED");
+    assert.deepEqual(result.awbs, ["AWB-123"]);
+});
+
+test("Pending Velocity cancellation refuses an order already in ready-to-ship", async t => {
+    t.after(resetVelocityTransport);
+    let cancellationCalls = 0;
+    setVelocityTransport(async (url) => {
+        if (new URL(url).pathname.endsWith("/cancel-order")) cancellationCalls++;
+        return jsonResponse({ data: [
+            { attributes: { status: "ready_for_pickup", tracking_number: "AWB-123", carrier: { id: "carrier-1" }, order: { display_id: "ORDER-NEW" } } },
+        ] });
+    });
+    await assert.rejects(
+        requestVelocityPendingOrderCancellation("ORDER-NEW", {
+            VELOCITY_API_TOKEN: "test-token",
+            VELOCITY_PICKUP_PINCODE: "462039",
+        }),
+        error => error.code === "VELOCITY_ORDER_NOT_PENDING",
+    );
+    assert.equal(cancellationCalls, 0);
+});
+
+test("Pending Velocity cancellation can reconcile an order removed from the New queue", async t => {
+    t.after(resetVelocityTransport);
+    const requests = [];
+    setVelocityTransport(async (url, options) => {
+        requests.push(JSON.parse(options.body));
+        return jsonResponse({ data: [] });
+    });
+    const result = await requestVelocityPendingOrderCancellation("ORDER-NEW", {
+        VELOCITY_API_TOKEN: "test-token",
+        VELOCITY_PICKUP_PINCODE: "462039",
+    });
+    assert.equal(result.state, "VOIDED");
+    assert.deepEqual(result.awbs, []);
+    assert.equal(requests.length, 2);
+});
+
+test("Admin can cancel locally before handoff or after a verified void, never after assignment", () => {
+    const { canCancelUnshippedOrder } = require("../src/services/velocityDispatch");
+    const order = {
+        overallStatus: "CONFIRMED", inventoryReservationStatus: "confirmed",
+        items: [{ itemStatus: "CONFIRMED" }], fulfillments: [],
+    };
+    assert.equal(canCancelUnshippedOrder(order, []), true);
+    order.velocityDispatch = { state: "SUBMITTED", providerOrderId: "provider-order" };
+    assert.equal(canCancelUnshippedOrder(order, []), false);
+    assert.equal(canCancelUnshippedOrder(order, [], { allowSubmitted: true }), true);
+    assert.equal(canCancelUnshippedOrder(order, [{ bookingState: "BOOKED", awbCode: "123" }], { allowSubmitted: true }), false);
+    order.velocityDispatch.state = "VOIDED";
+    assert.equal(canCancelUnshippedOrder(order, []), true);
+    assert.equal(canCancelUnshippedOrder(order, [{ bookingState: "CANCELLED", awbCode: "123" }]), false);
+});
+
+test("Velocity charges are batched by AWB and preserve debits, credits and missing values", async (t) => {
+    t.after(resetVelocityTransport);
+    const awbs = ["outbound", "no-charges", "missing"];
+    const env = { VELOCITY_API_TOKEN: "test-token", VELOCITY_PICKUP_PINCODE: "462039" };
+    let requests = 0;
+    setVelocityTransport(async (url, options) => {
+        requests++;
+        assert.equal(new URL(url).pathname, "/custom/api/v1/shipping-charges");
+        assert.equal(options.method, "POST");
+        assert.deepEqual(JSON.parse(options.body), { awbs });
+        return jsonResponse({ data: [
+            { tracking_number: "missing", error: "Unknown AWB" },
+            { tracking_number: "outbound", charges: [
+                { event_type: "shipment_debit", transaction_type: "debit", amount_with_gst: 120.78 },
+                { event_type: "shipment_credit", transaction_type: "credit", amount_with_gst: 33.98 },
+            ] },
+            { tracking_number: "no-charges", charges: [] },
+        ] });
+    });
+    assert.deepEqual(await getVelocityShipmentCharges([], env), []);
+    assert.deepEqual(await getVelocityShipmentCharges(awbs, env), [
+        { awbCode: "outbound", charges: [
+            { eventType: "shipment_debit", transactionType: "debit", amountWithGst: 120.78 },
+            { eventType: "shipment_credit", transactionType: "credit", amountWithGst: 33.98 },
+        ] },
+        { awbCode: "no-charges", charges: [] },
+        { awbCode: "missing", charges: null },
+    ]);
+    assert.equal(requests, 1);
+});
+
+test("Admin order routes expose cancellation but no carrier or support mutations", () => {
+    const routes = require("../src/routes/orders").stack
+        .filter(layer => layer.route)
+        .map(layer => layer.route);
+    assert.ok(routes.some(route => route.path === "/:id/cancel" && route.methods.post));
+    assert.ok(routes.every(route => !/shipments|offline-collections|manual-refunds|cases|fulfillments/.test(route.path)
+        || (route.methods.get && !route.methods.post && !route.methods.patch)));
+});
 
 test("Shipping config validation and safe unconfigured/status behavior", () => {
     const empty = getShippingQuoteConfig({});

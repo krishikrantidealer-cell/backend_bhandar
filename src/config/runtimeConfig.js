@@ -384,8 +384,14 @@ function getShippingOperationsConfig(env = process.env) {
 function getShippingOperationsStatus(env = process.env) {
     try {
         const cfg = getShippingOperationsConfig(env);
+        const configured = cfg.activeProvider === "shiprocket"
+            ? cfg.shiprocket.configured
+            : cfg.activeProvider === "velocity"
+                ? cfg.velocity.configured
+                : (cfg.shiprocket.configured || cfg.velocity.configured);
         return {
             activeProvider: cfg.activeProvider || "none",
+            configured,
             shiprocket: {
                 configured: cfg.shiprocket.configured,
                 webhookConfigured: cfg.shiprocket.webhookConfigured,
@@ -400,6 +406,7 @@ function getShippingOperationsStatus(env = process.env) {
     } catch {
         return {
             activeProvider: "invalid",
+            configured: false,
             shiprocket: { configured: false, webhookConfigured: false, missingFields: ["SHIPROCKET_API_URL"] },
             velocity: { configured: false, webhookConfigured: false, missingFields: ["VELOCITY_API_URL"] },
         };

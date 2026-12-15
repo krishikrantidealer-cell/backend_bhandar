@@ -74,10 +74,7 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
         roundPartialAdvancePaise,
         calculateCancellationDeduction,
     } = require("../src/services/pricingPolicyService");
-    const {
-        calculateOrderTotals,
-        allocatePaise,
-    } = require("../src/services/checkoutCalculator");
+    const { calculateOrderTotals } = require("../src/services/checkoutCalculator");
     const razorpayClient = require("../src/services/razorpayClient");
 
     await Promise.all([
@@ -451,7 +448,8 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
         shippingAddress: validAddress,
     }, cust.token);
     assert.equal(quoteV1.res.status, 201);
-    assert.equal(quoteV1.data.data.pricing.deliveryCharges, 80);
+    assert.equal(quoteV1.data.data.pricing.deliveryCharges, 0);
+    assert.equal(quoteV1.data.data.pricing.codCharges, 0);
     assert.equal(quoteV1.data.data.shipping.deliveryCharges, undefined);
     assert.equal(quoteV1.data.data.shipping.codCharges, undefined);
     assert.equal(quoteV1.data.data.shipping.provider, undefined);
@@ -551,12 +549,10 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
         shippingAddress: validAddress,
     }, cust.token);
     assert.equal(allocQuote.res.status, 201);
-    const expectedAllocated = allocatePaise(10000, [72000, 84000])[0] / 100;
-    assert.equal(allocQuote.data.data.pricing.deliveryCharges, expectedAllocated);
-    assert.equal(allocQuote.data.data.pricing.codCharges, 40); // not all qualify -> full COD surcharge
+    assert.equal(allocQuote.data.data.pricing.deliveryCharges, 0);
+    assert.equal(allocQuote.data.data.pricing.codCharges, 0);
 
-    // Product-level charge overrides changed after quote creation must be
-    // re-resolved at redemption and invalidate the now-stale quote.
+    // Product-level delivery/COD overrides no longer add customer charges.
     const overrideQuote = await http("POST", "/api/checkout/quote", {
         paymentType: "COD",
         items: [{ productId: String(prod._id), variantId: String(v900._id), quantity: 1 }],
@@ -568,14 +564,15 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
     overrideVariant.shippingChargeOverride = 50;
     overrideVariant.codChargeOverride = 20;
     await overrideProduct.save();
-    const staleOverrideOrder = await http("POST", "/api/orders", {
+    const overrideOrder = await http("POST", "/api/orders", {
         paymentType: "COD",
         quoteId: overrideQuote.data.data.quoteId,
         items: [{ productId: String(prod._id), variantId: String(v900._id), quantity: 1 }],
         shippingAddress: validAddress,
     }, cust.token, { "Idempotency-Key": randomUUID() });
-    assert.equal(staleOverrideOrder.res.status, 409);
-    assert.equal(staleOverrideOrder.data.code, "QUOTE_STALE");
+    assert.equal(overrideOrder.res.status, 201);
+    assert.equal(overrideOrder.data.order.financialSummary.deliveryCharges, 0);
+    assert.equal(overrideOrder.data.order.financialSummary.codCharges, 0);
     overrideVariant.shippingChargeOverride = null;
     overrideVariant.codChargeOverride = null;
     await overrideProduct.save();

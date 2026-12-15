@@ -4,14 +4,14 @@ const Order = require("../models/Order");
 const ShipmentOperation = require("../models/ShipmentOperation");
 const ShipmentWebhookEvent = require("../models/ShipmentWebhookEvent");
 const logger = require("../config/logger");
+const { canCancelUnshippedOrder } = require("../services/velocityDispatch");
+const { finalizeVelocityPendingCancellation } = require("./orderController");
+const { markOrdersChanged, markDashboardChanged, markProductsChanged } = require("../services/dashboardUpdates");
 const { getShippingOperationsConfig } = require("../config/runtimeConfig");
 const {
-    resolveProviderConfig,
-    createShipmentBooking,
-    reconcileShipmentBooking,
-    generateShipmentLabel,
-    scheduleShipmentPickup,
-    syncShipmentTracking,
+    MAX_VELOCITY_CHARGE_AWBS,
+    getVelocityShipmentCharges,
+    verifyVelocityOrderVoided,
 } = require("../services/shippingProviderService");
 const {
     mapProviderStatusToCanonical,
@@ -19,7 +19,6 @@ const {
     buildCustomerTrackingView,
 } = require("../services/orderTrackingService");
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const WEBHOOK_LEASE_MS = 5 * 60 * 1000;
 
 function shipError(message, status = 400, code = "SHIPMENT_ERROR") {
@@ -40,15 +39,6 @@ function constantTimeEqual(a, b) {
     const bufB = Buffer.from(b);
     if (bufA.length !== bufB.length) return false;
     return crypto.timingSafeEqual(bufA, bufB);
-}
-
-function hashBookingRequest({ provider, itemOrderIds, courierId, packageOverrides }) {
-    return crypto.createHash("sha256").update(JSON.stringify({
-        provider,
-        itemOrderIds: [...itemOrderIds].sort((a, b) => String(a).localeCompare(String(b))),
-        courierId: courierId ? String(courierId) : null,
-        packageOverrides: packageOverrides || null,
-    })).digest("hex");
 }
 
 function upsertOrderShipmentSnapshot(order, op) {
@@ -143,9 +133,27 @@ const getOrderTracking = async (req, res, next) => {
 // GET /api/orders/:id/shipments (Admin only)
 const getOrderShipments = async (req, res, next) => {
     try {
-        const order = await Order.findOne(orderLookup(req.params.id)).lean();
+        let order = await Order.findOne(orderLookup(req.params.id)).lean();
         if (!order) {
             return res.status(404).json({ success: false, message: "Order not found" });
+        }
+        if (order.velocityDispatch?.state === "CANCEL_REQUESTED") {
+            try {
+                if (await verifyVelocityOrderVoided(order.orderNumber)) {
+                    await mongoose.connection.transaction(async session => {
+                        const current = await Order.findById(order._id).session(session);
+                        if (current?.velocityDispatch?.state === "CANCEL_REQUESTED") {
+                            await finalizeVelocityPendingCancellation(current, session);
+                        }
+                    });
+                    order = await Order.findById(order._id).lean();
+                    void markOrdersChanged();
+                    void markProductsChanged();
+                    void markDashboardChanged();
+                }
+            } catch (error) {
+                logger.warn("orders.velocity_cancellation_reconcile_deferred", { orderNumber: order.orderNumber, errorName: error?.name });
+            }
         }
         const operations = await ShipmentOperation.find({ orderId: order._id }).sort({ createdAt: -1 }).lean();
         return res.json({
@@ -158,6 +166,9 @@ const getOrderShipments = async (req, res, next) => {
                 customerTracking: buildCustomerTrackingView(order),
                 fulfillments: order.fulfillments || [],
                 operations,
+                canCancelOrder: canCancelUnshippedOrder(order, operations, { allowSubmitted: true }),
+                velocityDispatchStatus: order.velocityDispatch?.state ?? null,
+                reverseTracking: order.velocityReverseTracking ?? null,
             },
         });
     } catch (error) {
@@ -165,327 +176,31 @@ const getOrderShipments = async (req, res, next) => {
     }
 };
 
-// POST /api/orders/:id/shipments/book (Admin only)
-const bookShipment = async (req, res, next) => {
+const getOrderShipmentCharges = async (req, res, next) => {
     try {
-        const body = req.body || {};
-        const idempotencyKey = String(req.get("Idempotency-Key") || body.idempotencyKey || "").trim().toLowerCase();
-        if (!UUID_RE.test(idempotencyKey)) {
-            throw shipError("A UUID Idempotency-Key is required", 400, "IDEMPOTENCY_KEY_REQUIRED");
-        }
-
-        const { provider } = resolveProviderConfig(body.provider, process.env);
-        const order = await Order.findOne(orderLookup(req.params.id));
+        const order = await Order.findOne(orderLookup(req.params.id)).select("_id").lean();
         if (!order) throw shipError("Order not found", 404, "ORDER_NOT_FOUND");
-        if (["CANCELLED", "REFUNDED", "HOLD", "FAILED"].includes(order.overallStatus)) {
-            throw shipError(`Cannot book shipment for order in ${order.overallStatus} state`, 409, "ORDER_NOT_ELIGIBLE");
+        const operations = await ShipmentOperation.find({
+            orderId: order._id,
+            provider: "VELOCITY",
+            awbCode: { $type: "string", $gt: "" },
+        }).select("awbCode -_id").limit(MAX_VELOCITY_CHARGE_AWBS + 1).lean();
+        if (operations.length > MAX_VELOCITY_CHARGE_AWBS) {
+            throw shipError("This order has too many shipments for one charge lookup", 422, "SHIPMENT_CHARGE_LIMIT");
         }
-        if (order.payment?.paymentType !== "COD" && order.payment?.status !== "captured") {
-            throw shipError("Online payment must be captured before booking shipment", 409, "PAYMENT_NOT_CAPTURED");
-        }
-
-        const requestedIds = Array.isArray(body.itemOrderIds) && body.itemOrderIds.length > 0
-            ? [...new Set(body.itemOrderIds.map(String))]
-            : order.items.filter(item => ["PENDING", "CONFIRMED"].includes(item.itemStatus)).map(item => item.itemOrderId);
-
-        const items = order.items.filter(item => requestedIds.includes(item.itemOrderId));
-        if (items.length === 0 || items.length !== requestedIds.length) {
-            throw shipError("Invalid itemOrderIds for shipment booking", 400, "INVALID_ITEMS");
-        }
-        if (items.some(item => !["PENDING", "CONFIRMED"].includes(item.itemStatus))) {
-            throw shipError("Only pending or confirmed items can be booked for shipment", 409, "ITEM_NOT_ELIGIBLE");
-        }
-
-        const requestHash = hashBookingRequest({
-            provider,
-            itemOrderIds: requestedIds,
-            courierId: body.courierId,
-            packageOverrides: body.package,
-        });
-
-        let op = await ShipmentOperation.findOne({ orderId: order._id, idempotencyKey });
-        if (provider === "VELOCITY" && op?.bookingState !== "BOOKED") {
-            const activeBooking = await ShipmentOperation.exists({
-                orderId: order._id,
-                provider: "VELOCITY",
-                idempotencyKey: { $ne: idempotencyKey },
-                bookingState: { $in: ["BOOKING", "BOOKED", "UNCERTAIN"] },
-            });
-            if (activeBooking) {
-                throw shipError("A Velocity shipment already exists or needs reconciliation. Refresh shipment details before retrying.", 409, "SHIPMENT_RECONCILE_REQUIRED");
-            }
-        }
-        if (op) {
-            if (op.requestHash !== requestHash) {
-                throw shipError("Idempotency-Key was already used for a different shipment booking", 409, "IDEMPOTENCY_KEY_REUSED");
-            }
-            if (op.bookingState === "BOOKED") {
-                return res.status(200).json({ success: true, replayed: true, data: op, order });
-            }
-            if (op.bookingState === "UNCERTAIN" || op.bookingState === "BOOKING") {
-                throw shipError("Previous booking attempt has an uncertain state; reconcile before retrying", 409, "SHIPMENT_RECONCILE_REQUIRED");
-            }
-            op.bookingState = "BOOKING";
-            op.attempts += 1;
-            op.lastErrorCode = null;
-            op.lastErrorMessage = null;
-            op.auditTrail.push({
-                action: "BOOKING_RETRY",
-                bookingState: "BOOKING",
-                actorType: "ADMIN",
-                actorId: String(req.user.id),
-                note: "Retrying failed shipment booking",
-                occurredAt: new Date(),
-            });
-            await op.save();
-        } else {
-            op = await ShipmentOperation.create({
-                operationId: `SHIP-${crypto.randomUUID()}`,
-                orderId: order._id,
-                orderNumber: order.orderNumber,
-                itemOrderIds: requestedIds,
-                provider,
-                idempotencyKey,
-                requestHash,
-                bookingState: "BOOKING",
-                courierId: body.courierId ? String(body.courierId) : null,
-                labelStatus: "NOT_REQUESTED",
-                pickupStatus: "NOT_REQUESTED",
-                auditTrail: [{
-                    action: "BOOKING_STARTED",
-                    bookingState: "BOOKING",
-                    actorType: "ADMIN",
-                    actorId: String(req.user.id),
-                    note: `Initiated ${provider} shipment booking`,
-                    occurredAt: new Date(),
-                }],
-            });
-        }
-
-        let booking;
-        try {
-            booking = await createShipmentBooking({
-                provider,
-                order,
-                items,
-                packageOverrides: body.package,
-                courierId: body.courierId,
-            }, process.env);
-        } catch (err) {
-            const isUncertain = err?.code === "SHIPPING_PROVIDER_UNCERTAIN" || err?.statusCode === 503;
-            if (isUncertain && err.providerOrderId) op.providerOrderId = err.providerOrderId;
-            if (isUncertain && err.providerShipmentId) op.providerShipmentId = err.providerShipmentId;
-            op.bookingState = isUncertain ? "UNCERTAIN" : "FAILED";
-            op.lastErrorCode = err?.code || "SHIPPING_PROVIDER_ERROR";
-            op.lastErrorMessage = String(err?.message || "Shipment booking failed").slice(0, 500);
-            op.auditTrail.push({
-                action: isUncertain ? "BOOKING_UNCERTAIN" : "BOOKING_FAILED",
-                bookingState: op.bookingState,
-                actorType: "SYSTEM",
-                actorId: String(req.user.id),
-                note: op.lastErrorMessage,
-                occurredAt: new Date(),
-            });
-            await op.save();
-            return res.status(err?.statusCode || 502).json({
-                success: false,
-                code: op.lastErrorCode,
-                message: op.lastErrorMessage,
-                operation: op,
-            });
-        }
-
-        op.bookingState = "BOOKED";
-        op.providerOrderId = booking.providerOrderId;
-        op.providerShipmentId = booking.providerShipmentId;
-        op.awbCode = booking.awbCode;
-        op.courierId = booking.courierId || op.courierId;
-        op.carrier = booking.carrier;
-        op.lastRawStatus = booking.rawStatus;
-        if (booking.labelStatus) op.labelStatus = booking.labelStatus;
-        if (booking.pickupStatus) op.pickupStatus = booking.pickupStatus;
-        op.trackingStatusCanonical = "PROCESSING";
-        op.lastErrorCode = null;
-        op.lastErrorMessage = null;
-        op.auditTrail.push({
-            action: "BOOKING_SUCCEEDED",
-            bookingState: "BOOKED",
-            actorType: "ADMIN",
-            actorId: String(req.user.id),
-            note: `Booked via ${provider} (shipment=${booking.providerShipmentId || "pending"})`,
-            occurredAt: new Date(),
-        });
-
-        upsertOrderShipmentSnapshot(order, op);
-        applyCanonicalTrackingUpdate(order, "PROCESSING", { occurredAt: new Date(), rawStatus: booking.rawStatus });
-        if (order.overallStatus === "PENDING") {
-            order.setOverallStatus("CONFIRMED", { actor: "ADMIN", adminId: req.user.id, itemOrderIds: requestedIds, note: "Confirmed with shipment booking" });
-        }
-        await op.save();
-        await order.save();
-
-        return res.status(201).json({ success: true, data: op, order });
+        const shipments = await getVelocityShipmentCharges(operations.map(op => op.awbCode));
+        return res.json({ success: true, data: { shipments } });
     } catch (error) {
-        if (error?.code && (error?.statusCode || error?.status)) {
-            return res.status(error.statusCode || error.status).json({ success: false, code: error.code, message: error.message });
-        }
-        return next(error);
-    }
-};
-
-// POST /api/orders/:id/shipments/:operationId/reconcile (Admin only)
-const reconcileShipment = async (req, res, next) => {
-    try {
-        const order = await Order.findOne(orderLookup(req.params.id));
-        if (!order) throw shipError("Order not found", 404, "ORDER_NOT_FOUND");
-        const op = await ShipmentOperation.findOne({ orderId: order._id, operationId: req.params.operationId });
-        if (!op) throw shipError("Shipment operation not found", 404, "SHIPMENT_OPERATION_NOT_FOUND");
-
-        const result = await reconcileShipmentBooking({ provider: op.provider, order, operation: op }, process.env);
-        if (!result.found) {
-            if (op.bookingState === "UNCERTAIN" || op.bookingState === "BOOKING") {
-                op.bookingState = "FAILED";
-                op.lastErrorCode = "BOOKING_NOT_FOUND_AT_PROVIDER";
-                op.lastErrorMessage = "No booking found at provider during reconciliation; safe to retry";
-                op.auditTrail.push({
-                    action: "RECONCILE_NOT_FOUND",
-                    bookingState: "FAILED",
-                    actorType: "ADMIN",
-                    actorId: String(req.user.id),
-                    note: op.lastErrorMessage,
-                    occurredAt: new Date(),
-                });
-                await op.save();
-            }
-            return res.json({ success: true, found: false, data: op, order });
-        }
-
-        if (op.bookingState !== "CANCELLED") op.bookingState = "BOOKED";
-        op.providerOrderId = result.providerOrderId || op.providerOrderId;
-        op.providerShipmentId = result.providerShipmentId || op.providerShipmentId;
-        op.awbCode = result.awbCode || op.awbCode;
-        op.carrier = result.carrier || op.carrier;
-        if (op.bookingState !== "CANCELLED") op.lastRawStatus = result.rawStatus || op.lastRawStatus;
-        op.lastErrorCode = null;
-        op.lastErrorMessage = null;
-        const mapped = mapProviderStatusToCanonical(op.provider, result.rawStatus);
-        op.auditTrail.push({
-            action: "RECONCILE_FOUND",
-            bookingState: op.bookingState,
-            actorType: "ADMIN",
-            actorId: String(req.user.id),
-            note: `Reconciled booking from ${op.provider} (${result.rawStatus})`,
-            occurredAt: new Date(),
-        });
-
-        applyShipmentTrackingMilestone(order, op, mapped, result.rawStatus, new Date(), "ADMIN", req.user.id);
-        await op.save();
-        await order.save();
-        return res.json({ success: true, found: true, data: op, order });
-    } catch (error) {
-        if (error?.code && (error?.statusCode || error?.status)) {
-            return res.status(error.statusCode || error.status).json({ success: false, code: error.code, message: error.message });
-        }
-        return next(error);
-    }
-};
-
-// POST /api/orders/:id/shipments/:operationId/label (Admin only)
-const generateLabel = async (req, res, next) => {
-    try {
-        const order = await Order.findOne(orderLookup(req.params.id));
-        if (!order) throw shipError("Order not found", 404, "ORDER_NOT_FOUND");
-        const op = await ShipmentOperation.findOne({ orderId: order._id, operationId: req.params.operationId });
-        if (!op) throw shipError("Shipment operation not found", 404, "SHIPMENT_OPERATION_NOT_FOUND");
-        if (op.bookingState !== "BOOKED") {
-            throw shipError("Shipment must be BOOKED before generating a label", 409, "SHIPMENT_NOT_BOOKED");
-        }
-        const { labelUrl } = await generateShipmentLabel({
-            provider: op.provider,
-            providerShipmentId: op.providerShipmentId,
-        }, process.env);
-        op.labelUrl = labelUrl;
-        op.labelStatus = "GENERATED";
-        op.auditTrail.push({
-            action: "LABEL_GENERATED",
-            bookingState: op.bookingState,
-            actorType: "ADMIN",
-            actorId: String(req.user.id),
-            note: "Generated shipping label",
-            occurredAt: new Date(),
-        });
-        upsertOrderShipmentSnapshot(order, op);
-        await op.save();
-        await order.save();
-        return res.json({ success: true, data: op, order });
-    } catch (error) {
-        if (error?.code && (error?.statusCode || error?.status)) {
-            return res.status(error.statusCode || error.status).json({ success: false, code: error.code, message: error.message });
-        }
-        return next(error);
-    }
-};
-
-// POST /api/orders/:id/shipments/:operationId/pickup (Admin only)
-const schedulePickup = async (req, res, next) => {
-    try {
-        const body = req.body || {};
-        const order = await Order.findOne(orderLookup(req.params.id));
-        if (!order) throw shipError("Order not found", 404, "ORDER_NOT_FOUND");
-        const op = await ShipmentOperation.findOne({ orderId: order._id, operationId: req.params.operationId });
-        if (!op) throw shipError("Shipment operation not found", 404, "SHIPMENT_OPERATION_NOT_FOUND");
-        if (op.bookingState !== "BOOKED") {
-            throw shipError("Shipment must be BOOKED before scheduling pickup", 409, "SHIPMENT_NOT_BOOKED");
-        }
-
-        if (body.exceptionReason) {
-            const reason = String(body.exceptionReason).trim().slice(0, 500);
-            op.pickupStatus = "PICKUP_EXCEPTION";
-            op.pickupExceptionReason = reason;
-            op.auditTrail.push({
-                action: "PICKUP_EXCEPTION",
-                bookingState: op.bookingState,
-                actorType: "ADMIN",
-                actorId: String(req.user.id),
-                note: reason,
-                occurredAt: new Date(),
-            });
-            upsertOrderShipmentSnapshot(order, op);
-            await op.save();
-            await order.save();
-            return res.json({ success: true, data: op, order });
-        }
-
-        const pickup = await scheduleShipmentPickup({
-            provider: op.provider,
-            providerShipmentId: op.providerShipmentId,
-        }, process.env);
-        op.pickupStatus = pickup.pickupStatus;
-        op.pickupScheduledAt = pickup.pickupScheduledAt;
-        op.pickupExceptionReason = null;
-        op.lastRawStatus = pickup.rawStatus || op.lastRawStatus;
-        op.auditTrail.push({
-            action: "PICKUP_SCHEDULED",
-            bookingState: op.bookingState,
-            actorType: "ADMIN",
-            actorId: String(req.user.id),
-            note: "Scheduled carrier pickup",
-            occurredAt: new Date(),
-        });
-        upsertOrderShipmentSnapshot(order, op);
-        await op.save();
-        await order.save();
-        return res.json({ success: true, data: op, order });
-    } catch (error) {
-        if (error?.code && (error?.statusCode || error?.status)) {
-            return res.status(error.statusCode || error.status).json({ success: false, code: error.code, message: error.message });
-        }
         return next(error);
     }
 };
 
 function applyShipmentTrackingMilestone(order, op, mappedStatus, rawStatus, occurredAt, actorType, actorId, note) {
     if (op.provider === "VELOCITY" && (op.bookingState === "CANCELLED" || /^cancell?ed$/i.test(String(rawStatus || "").trim()))) {
+        if (op.bookingState !== "CANCELLED" && op.pickupStatus === "PICKED_UP") {
+            return { applied: false, canonicalStatus: op.trackingStatusCanonical, unknown: false };
+        }
+        op.cancellationRequestedAt = null;
         if (op.bookingState !== "CANCELLED") {
             op.bookingState = "CANCELLED";
             op.trackingStatusCanonical = "CANCELLED";
@@ -517,6 +232,7 @@ function applyShipmentTrackingMilestone(order, op, mappedStatus, rawStatus, occu
 
     const ids = new Set(op.itemOrderIds);
     if (applied && ["SHIPPED", "OUT_FOR_DELIVERY"].includes(canonicalStatus)) {
+        op.cancellationRequestedAt = null;
         op.pickupStatus = "PICKED_UP";
         order.items = order.items.map(item =>
             ids.has(item.itemOrderId) && item.itemStatus === "CONFIRMED"
@@ -527,6 +243,7 @@ function applyShipmentTrackingMilestone(order, op, mappedStatus, rawStatus, occu
             order.setOverallStatus("SHIPPED", { actor: actorType === "WEBHOOK" ? "SYSTEM" : "ADMIN", adminId: actorId || undefined, itemOrderIds: op.itemOrderIds, note: note || `Tracking updated to ${canonicalStatus}` });
         }
     } else if (applied && canonicalStatus === "DELIVERED") {
+        op.cancellationRequestedAt = null;
         op.pickupStatus = "PICKED_UP";
         order.items = order.items.map(item =>
             ids.has(item.itemOrderId) && ["CONFIRMED", "DISPATCHED"].includes(item.itemStatus)
@@ -556,68 +273,20 @@ function applyShipmentTrackingMilestone(order, op, mappedStatus, rawStatus, occu
     return { applied, canonicalStatus, unknown };
 }
 
-// POST /api/orders/:id/shipments/:operationId/tracking-sync (Admin only)
-const syncTracking = async (req, res, next) => {
-    try {
-        const order = await Order.findOne(orderLookup(req.params.id));
-        if (!order) throw shipError("Order not found", 404, "ORDER_NOT_FOUND");
-        const op = await ShipmentOperation.findOne({ orderId: order._id, operationId: req.params.operationId });
-        if (!op) throw shipError("Shipment operation not found", 404, "SHIPMENT_OPERATION_NOT_FOUND");
-        if (op.bookingState !== "BOOKED") {
-            throw shipError("Shipment must be BOOKED before syncing tracking", 409, "SHIPMENT_NOT_BOOKED");
-        }
-        const synced = await syncShipmentTracking({
-            provider: op.provider,
-            providerShipmentId: op.providerShipmentId,
-            awbCode: op.awbCode,
-        }, process.env);
-        const mapped = mapProviderStatusToCanonical(op.provider, synced.rawStatus);
-        if (synced.labelStatus) op.labelStatus = synced.labelStatus;
-        applyShipmentTrackingMilestone(order, op, mapped, synced.rawStatus, synced.occurredAt, "ADMIN", req.user.id);
-        await op.save();
-        await order.save();
-        return res.json({ success: true, data: op, order });
-    } catch (error) {
-        if (error?.code && (error?.statusCode || error?.status)) {
-            return res.status(error.statusCode || error.status).json({ success: false, code: error.code, message: error.message });
-        }
-        return next(error);
-    }
-};
-
-// POST /api/orders/:id/shipments/:operationId/exception (Admin only)
-const recordDeliveryException = async (req, res, next) => {
-    try {
-        const body = req.body || {};
-        const nextStatus = String(body.canonicalStatus || "DELIVERY_ISSUE").trim().toUpperCase();
-        if (!["DELIVERY_ISSUE", "SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED", "RETURN_TO_ORIGIN"].includes(nextStatus)) {
-            throw shipError("Invalid canonicalStatus for exception/resume update", 400, "INVALID_TRACKING_STATUS");
-        }
-        const note = String(body.note || "").trim().slice(0, 500) || `Admin set status to ${nextStatus}`;
-        const order = await Order.findOne(orderLookup(req.params.id));
-        if (!order) throw shipError("Order not found", 404, "ORDER_NOT_FOUND");
-        const op = await ShipmentOperation.findOne({ orderId: order._id, operationId: req.params.operationId });
-        if (!op) throw shipError("Shipment operation not found", 404, "SHIPMENT_OPERATION_NOT_FOUND");
-
-        const result = applyShipmentTrackingMilestone(order, op, nextStatus, body.rawStatus || nextStatus, new Date(), "ADMIN", req.user.id, note);
-        if (!result.applied) {
-            throw shipError(`Cannot transition tracking from ${result.canonicalStatus} to ${nextStatus}`, 409, "INVALID_TRACKING_TRANSITION");
-        }
-        await op.save();
-        await order.save();
-        return res.json({ success: true, data: op, order });
-    } catch (error) {
-        if (error?.code && (error?.statusCode || error?.status)) {
-            return res.status(error.statusCode || error.status).json({ success: false, code: error.code, message: error.message });
-        }
-        return next(error);
-    }
-};
-
 async function claimShipmentWebhookEvent(provider, eventId, rawStatus, mappedCanonicalStatus) {
     const existing = await ShipmentWebhookEvent.findOne({ provider, eventId });
     if (existing) {
         if (existing.status === "processed") {
+            const isUnmatchedVelocityCancellation = provider === "VELOCITY"
+                && !existing.orderId
+                && /^(cancell?ed|rejected)$/i.test(rawStatus);
+            if (isUnmatchedVelocityCancellation) {
+                existing.status = "processing";
+                existing.processingStartedAt = new Date();
+                existing.attempts += 1;
+                await existing.save();
+                return { duplicate: false, eventDoc: existing };
+            }
             return { duplicate: true, eventDoc: existing };
         }
         const stale = existing.status === "processing"
@@ -651,18 +320,108 @@ async function claimShipmentWebhookEvent(provider, eventId, rawStatus, mappedCan
     }
 }
 
-async function processCarrierWebhook({ provider, eventId, rawStatus, rawSubStatus, awbCode, providerShipmentId, providerOrderId, orderNumber, occurredAt }) {
+async function registerDispatchedShipment({ orderNumber, providerOrderId, providerShipmentId, awbCode, carrierName, session }) {
+    if (!awbCode || !providerOrderId || !providerShipmentId) return null;
+    const order = await Order.findOne({
+        ...(orderNumber ? { orderNumber } : { "velocityDispatch.providerOrderId": providerOrderId }),
+        overallStatus: { $in: ["CONFIRMED", "SHIPPED"] },
+        "velocityDispatch.state": { $in: ["SENDING", "SUBMITTED", "NEEDS_REVIEW"] },
+    }).session(session);
+    if (!order || (order.velocityDispatch.providerOrderId && order.velocityDispatch.providerOrderId !== providerOrderId)) return null;
+    if (order.velocityDispatch.providerShipmentId && order.velocityDispatch.providerShipmentId !== providerShipmentId) return null;
+    const existing = await ShipmentOperation.exists({
+        orderId: order._id, provider: "VELOCITY", bookingState: { $in: ["BOOKING", "BOOKED", "UNCERTAIN", "CANCELLED"] },
+    }).session(session);
+    if (existing) return null;
+    const operation = new ShipmentOperation({
+        operationId: `SHIP-${crypto.randomUUID()}`,
+        orderId: order._id,
+        orderNumber: order.orderNumber,
+        itemOrderIds: order.items.map(item => item.itemOrderId),
+        provider: "VELOCITY",
+        providerOrderId,
+        providerShipmentId,
+        awbCode,
+        carrier: carrierName,
+        bookingState: "BOOKED",
+        trackingStatusCanonical: "PROCESSING",
+        idempotencyKey: crypto.randomUUID(),
+        requestHash: crypto.createHash("sha256").update(`VELOCITY|${providerShipmentId}|${awbCode}`).digest("hex"),
+    });
+    order.velocityDispatch = { state: "SUBMITTED", providerOrderId, providerShipmentId, startedAt: order.velocityDispatch.startedAt };
+    return { order, operation };
+}
+
+async function processCarrierWebhook({ provider, eventId, rawStatus, rawSubStatus, awbCode, providerShipmentId, providerOrderId, orderNumber, occurredAt, carrierName, shipmentType }) {
     const mapped = mapProviderStatusToCanonical(provider, rawStatus, rawSubStatus);
     const { duplicate, eventDoc } = await claimShipmentWebhookEvent(provider, eventId, rawStatus, mapped);
     if (duplicate) {
         return { status: "ok", duplicate: true };
     }
 
+    let cancellationFinalized = false;
     try {
         await mongoose.connection.transaction(async session => {
             const event = await ShipmentWebhookEvent.findById(eventDoc._id).session(session);
             if (!event || event.status !== "processing" || event.attempts !== eventDoc.attempts) {
                 throw shipError("Webhook lease changed; retry shortly", 503, "WEBHOOK_IN_PROGRESS");
+            }
+
+            if (provider === "VELOCITY" && ["return", "exchange"].includes(shipmentType)) {
+                const reverseOrder = orderNumber && await Order.findOne({ orderNumber, $or: [
+                    { "velocityDispatch.providerOrderId": { $type: "string", $gt: "" } },
+                    { "fulfillments.shipments.provider": "VELOCITY" },
+                ] }).session(session);
+                if (reverseOrder && (!reverseOrder.velocityReverseTracking?.occurredAt || occurredAt >= reverseOrder.velocityReverseTracking.occurredAt)) {
+                    reverseOrder.velocityReverseTracking = { kind: shipmentType, status: rawStatus, occurredAt };
+                    await reverseOrder.save({ session });
+                    event.orderId = reverseOrder._id;
+                }
+                event.status = "processed";
+                event.processedAt = new Date();
+                await event.save({ session });
+                return;
+            }
+
+            if (provider === "VELOCITY" && /^(cancell?ed|rejected)$/i.test(rawStatus)) {
+                const cancellationOrder = providerOrderId ? await Order.findOne({
+                    "velocityDispatch.state": "CANCEL_REQUESTED",
+                    "velocityDispatch.providerOrderId": providerOrderId,
+                }).session(session) : null;
+                const requestedAwbs = cancellationOrder?.velocityDispatch?.cancelRequestedAwbs || [];
+                const confirmedAwb = awbCode || (requestedAwbs.length === 1 ? requestedAwbs[0] : null);
+                const matchingAwb = confirmedAwb && requestedAwbs.includes(confirmedAwb);
+                if (cancellationOrder && matchingAwb) {
+                    const confirmedAwbs = new Set(cancellationOrder.velocityDispatch.cancelConfirmedAwbs || []);
+                    confirmedAwbs.add(confirmedAwb);
+                    cancellationOrder.velocityDispatch.cancelConfirmedAwbs = [...confirmedAwbs];
+                    const cancelledOperation = await ShipmentOperation.findOne({
+                        orderId: cancellationOrder._id,
+                        provider: "VELOCITY",
+                        awbCode: confirmedAwb,
+                    }).session(session);
+                    if (cancelledOperation) {
+                        cancelledOperation.bookingState = "CANCELLED";
+                        cancelledOperation.trackingStatusCanonical = "CANCELLED";
+                        cancelledOperation.lastRawStatus = rawStatus;
+                        cancelledOperation.lastTrackingUpdateAt = occurredAt;
+                        await cancelledOperation.save({ session });
+                    }
+                    const allConfirmed = requestedAwbs.length > 0 && requestedAwbs.every(value => confirmedAwbs.has(value));
+                    if (allConfirmed) {
+                        await finalizeVelocityPendingCancellation(cancellationOrder, session, occurredAt);
+                        cancellationFinalized = true;
+                    } else {
+                        await cancellationOrder.save({ session });
+                    }
+                    event.orderId = cancellationOrder._id;
+                    if (cancelledOperation) event.shipmentOperationId = cancelledOperation.operationId;
+                    event.status = "processed";
+                    event.processedAt = new Date();
+                    event.lastError = null;
+                    await event.save({ session });
+                    return;
+                }
             }
 
             const shipmentIdentifiers = [];
@@ -688,11 +447,62 @@ async function processCarrierWebhook({ provider, eventId, rawStatus, rawSubStatu
             } else if (shipmentIdentifiers.length) {
                 op = await ShipmentOperation.findOne({ $or: shipmentIdentifiers }).session(session);
             }
-            const order = op
+            let order = op
                 ? await Order.findById(op.orderId).session(session)
                 : (orderNumber && provider !== "VELOCITY"
                     ? await Order.findOne({ orderNumber }).session(session)
                     : null);
+            if (provider === "VELOCITY" && !op && shipmentType === "rto" && providerOrderId && mapped === "RETURN_TO_ORIGIN") {
+                const forward = await ShipmentOperation.find({
+                    provider: "VELOCITY", providerOrderId, bookingState: "BOOKED", ...(orderNumber ? { orderNumber } : {}),
+                }).limit(2).session(session);
+                if (forward.length === 1) {
+                    op = forward[0];
+                    order = await Order.findById(op.orderId).session(session);
+                }
+            }
+            if (provider === "VELOCITY" && !op) {
+                const dispatched = await registerDispatchedShipment({ orderNumber, providerOrderId, providerShipmentId, awbCode, carrierName, session });
+                if (dispatched) {
+                    order = dispatched.order;
+                    op = dispatched.operation;
+                }
+            }
+
+            if (provider === "VELOCITY" && !op && !awbCode && (providerOrderId || orderNumber)
+                && /^(cancell?ed|rejected)$/i.test(rawStatus)) {
+                // The dashboard can cancel an unassigned New order even though
+                // the public cancel API requires an AWB. Finalize only an exact
+                // provider ID and/or external order-number match with no active
+                // or manifested shipment operation.
+                const orderIdentity = providerOrderId && orderNumber
+                    ? { "velocityDispatch.providerOrderId": providerOrderId, orderNumber }
+                    : providerOrderId
+                        ? { "velocityDispatch.providerOrderId": providerOrderId }
+                        : { orderNumber };
+                const pendingOrder = await Order.findOne({
+                    ...orderIdentity,
+                    "velocityDispatch.state": { $in: ["SUBMITTED", "NEEDS_REVIEW", "CANCEL_REQUESTED"] },
+                }).session(session);
+                const hasActiveShipment = pendingOrder && await ShipmentOperation.exists({
+                    orderId: pendingOrder._id,
+                    $or: [
+                        { bookingState: { $ne: "FAILED" } },
+                        { awbCode: { $type: "string", $gt: "" } },
+                        { providerShipmentId: { $type: "string", $gt: "" } },
+                    ],
+                }).session(session);
+                if (pendingOrder && !hasActiveShipment) {
+                    await finalizeVelocityPendingCancellation(pendingOrder, session, occurredAt);
+                    cancellationFinalized = true;
+                    event.orderId = pendingOrder._id;
+                    event.status = "processed";
+                    event.processedAt = new Date();
+                    event.lastError = null;
+                    await event.save({ session });
+                    return;
+                }
+            }
 
             if (order && op) {
                 applyShipmentTrackingMilestone(order, op, mapped, rawStatus, occurredAt, "WEBHOOK", eventId);
@@ -715,6 +525,9 @@ async function processCarrierWebhook({ provider, eventId, rawStatus, rawSubStatu
             event.lastError = null;
             await event.save({ session });
         });
+        void markOrdersChanged();
+        void markDashboardChanged();
+        if (cancellationFinalized) void markProductsChanged();
         return { status: "ok", duplicate: false, mappedCanonicalStatus: mapped };
     } catch (err) {
         await ShipmentWebhookEvent.updateOne(
@@ -725,53 +538,6 @@ async function processCarrierWebhook({ provider, eventId, rawStatus, rawSubStatu
     }
 }
 
-// POST /api/webhooks/shiprocket
-const handleShiprocketWebhook = async (req, res, next) => {
-    try {
-        const cfg = getShippingOperationsConfig(process.env).shiprocket;
-        if (!cfg.webhookConfigured) {
-            return res.status(503).json({ success: false, code: "SHIPROCKET_WEBHOOK_UNCONFIGURED", message: "Shiprocket webhook secret is not configured" });
-        }
-        const providedKey = String(req.get("x-api-key") || req.get("x-shiprocket-signature") || "").trim();
-        const bearer = String(req.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
-        if (!constantTimeEqual(providedKey, cfg.webhookSecret) && !constantTimeEqual(bearer, cfg.webhookSecret)) {
-            logger.warn("shipping.shiprocket_webhook_unauthorized", { provider: "shiprocket" });
-            return res.status(401).json({ success: false, code: "INVALID_WEBHOOK_SIGNATURE", message: "Invalid Shiprocket webhook authentication" });
-        }
-
-        const body = req.body && typeof req.body === "object" ? req.body : {};
-        const rawStatus = String(body.current_status || body.shipment_status || body.status || "").trim();
-        const awbCode = body.awb ? String(body.awb).trim() : null;
-        const providerShipmentId = body.shipment_id ? String(body.shipment_id).trim() : null;
-        const providerOrderId = body.order_id ? String(body.order_id).trim() : null;
-        const orderNumber = body.channel_order_id ? String(body.channel_order_id).trim() : providerOrderId;
-        const occurredAt = body.current_timestamp || body.delivered_date || body.etd
-            ? new Date(body.current_timestamp || body.delivered_date || body.etd)
-            : new Date();
-        const eventId = String(body.event_id || req.get("x-shiprocket-event-id") || "").trim()
-            || crypto.createHash("sha256").update(`SHIPROCKET|${awbCode || providerShipmentId || orderNumber || ""}|${rawStatus}|${body.current_timestamp || body.delivered_date || ""}`).digest("hex");
-
-        const result = await processCarrierWebhook({
-            provider: "SHIPROCKET",
-            eventId,
-            rawStatus,
-            rawSubStatus: "",
-            awbCode,
-            providerShipmentId,
-            providerOrderId,
-            orderNumber,
-            occurredAt,
-        });
-        return res.json({ success: true, ...result });
-    } catch (error) {
-        if (error?.code && (error?.statusCode || error?.status)) {
-            return res.status(error.statusCode || error.status).json({ success: false, code: error.code, message: error.message });
-        }
-        return next(error);
-    }
-};
-
-// POST /api/webhooks/velocity
 const handleVelocityWebhook = async (req, res, next) => {
     try {
         const cfg = getShippingOperationsConfig(process.env).velocity;
@@ -800,9 +566,7 @@ const handleVelocityWebhook = async (req, res, next) => {
         const providerShipmentId = data.shipment_id ? String(data.shipment_id).trim() : null;
         const providerOrderId = data.order_id ? String(data.order_id).trim() : null;
         const orderNumber = String(data.order_display_id || data.order_external_id || "").trim() || null;
-        if (String(data.shipment_type || "").trim().toLowerCase() === "return") {
-            return res.json({ success: true, status: "ignored", reason: "reverse_shipment" });
-        }
+        const shipmentType = String(data.shipment_type || "").trim().toLowerCase();
         if (!rawStatus || ![awbCode, providerShipmentId, providerOrderId, orderNumber].some(Boolean)) {
             throw shipError("Velocity webhook requires a status and shipment identifier", 400, "INVALID_WEBHOOK_EVENT");
         }
@@ -822,6 +586,8 @@ const handleVelocityWebhook = async (req, res, next) => {
             providerOrderId,
             orderNumber,
             occurredAt,
+            carrierName: typeof data.carrier_name === "string" ? data.carrier_name.trim().slice(0, 120) : null,
+            shipmentType,
         });
         return res.json({ success: true, ...result });
     } catch (error) {
@@ -836,12 +602,6 @@ module.exports = {
     upsertOrderShipmentSnapshot,
     getOrderTracking,
     getOrderShipments,
-    bookShipment,
-    reconcileShipment,
-    generateLabel,
-    schedulePickup,
-    syncTracking,
-    recordDeliveryException,
-    handleShiprocketWebhook,
+    getOrderShipmentCharges,
     handleVelocityWebhook,
 };

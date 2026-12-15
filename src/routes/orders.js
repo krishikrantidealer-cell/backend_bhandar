@@ -15,27 +15,13 @@ const {
     createOrder,
     createRazorpayOrder,
     handleRazorpayWebhook,
-    updateOrderFulfillment,
-    updateOrderNotes
+    cancelOrderItems,
+    requestOrderCancellation,
 } = require("../controllers/orderController");
-const {
-    getOrderCasesAndLedger,
-    createOfflineCase,
-    transitionOfflineCase,
-    updateCaseKycChecklist,
-    recordOfflineCollection,
-    approveManualRefund,
-    updateManualRefundTransfer,
-} = require("../controllers/offlineCaseController");
 const {
     getOrderTracking,
     getOrderShipments,
-    bookShipment,
-    reconcileShipment,
-    generateLabel,
-    schedulePickup,
-    syncTracking,
-    recordDeliveryException,
+    getOrderShipmentCharges,
 } = require("../controllers/shipmentController");
 
 const validateOrderId = validateRequest({ params: { id: { type: "string", required: true, nonEmpty: true, maxLength: 64 } } });
@@ -48,10 +34,9 @@ const validateAdminOrderQuery = validateRequest({ query: {
     page: { type: "integer", min: 1, max: 1000 },
     limit: { type: "integer", min: 1, max: 500 },
     search: { type: "string", maxLength: 120 },
-    overallStatus: { type: "string", pattern: /^(PENDING|CONFIRMED|SHIPPED|DELIVERED|CANCELLED|REFUNDED|HOLD|FAILED)$/i },
-    paymentStatus: { type: "string", pattern: /^(created|authorized|captured|refunded|failed)$/i },
+    orderStatus: { type: "string", pattern: /^(PENDING|PROCESSING|SHIPPED|OUT_FOR_DELIVERY|DELIVERED|CANCELLED|RTO)$/i },
+    paymentDisplayStatus: { type: "string", pattern: /^(PENDING|PREPAID|PARTIALLY_PAID|FAILED)$/i },
     paymentMethod: { type: "string", pattern: /^(PREPAID|PARTIAL|COD)$/i },
-    fulfillmentStatus: { type: "string", pattern: /^(CONFIRMED|DISPATCHED|DELIVERED|CANCELLED)$/i },
     from: { type: "string", pattern: /^\d{4}-\d{2}-\d{2}$/ },
     to: { type: "string", pattern: /^\d{4}-\d{2}-\d{2}$/ },
 } });
@@ -61,35 +46,11 @@ const customerOnly = (req, res, next) => req.user?.role === "customer" ? next()
 // GET /api/orders                     — list all (with pagination, search, status filters, protected - admin only)
 router.get("/", authMiddleware, adminMiddleware, validateAdminOrderQuery, getAllOrders);
 
-// Operational mutations are deliberately admin/support-only. Cancellation, return and
-// refund actions must go through the audited offline-case workflow below.
+// Admin monitors fulfillment and may cancel an eligible unshipped order.
 const adminOrderWrite = [authMiddleware, adminMiddleware, validateOrderId, adminWriteRateLimiter];
-const offlineWorkflowRequired = (_req, res) => res.status(410).json({
-    success: false,
-    code: "OFFLINE_CASE_WORKFLOW_REQUIRED",
-    message: "Use the audited offline case workflow for cancellation, returns, and manual refunds.",
-});
-router.post("/:id/cancel", ...adminOrderWrite, offlineWorkflowRequired);
-router.post("/:id/returns", ...adminOrderWrite, offlineWorkflowRequired);
-router.post("/:id/refunds", ...adminOrderWrite, offlineWorkflowRequired);
-router.post("/:id/fulfillments", ...adminOrderWrite, updateOrderFulfillment);
-router.patch("/:id/notes", ...adminOrderWrite, updateOrderNotes);
-router.get("/:id/cases", authMiddleware, adminMiddleware, validateOrderId, getOrderCasesAndLedger);
-router.post("/:id/cases", ...adminOrderWrite, createOfflineCase);
-router.post("/:id/cases/:caseId/transition", ...adminOrderWrite, transitionOfflineCase);
-router.patch("/:id/cases/:caseId/kyc", ...adminOrderWrite, updateCaseKycChecklist);
-router.post("/:id/offline-collections", ...adminOrderWrite, recordOfflineCollection);
-router.post("/:id/manual-refunds", ...adminOrderWrite, approveManualRefund);
-router.patch("/:id/manual-refunds/:refundLedgerId", ...adminOrderWrite, updateManualRefundTransfer);
-
-// Module 7: Admin shipment operations
+router.post("/:id/cancel", ...adminOrderWrite, cancelOrderItems);
 router.get("/:id/shipments", authMiddleware, adminMiddleware, validateOrderId, getOrderShipments);
-router.post("/:id/shipments/book", ...adminOrderWrite, bookShipment);
-router.post("/:id/shipments/:operationId/reconcile", ...adminOrderWrite, reconcileShipment);
-router.post("/:id/shipments/:operationId/label", ...adminOrderWrite, generateLabel);
-router.post("/:id/shipments/:operationId/pickup", ...adminOrderWrite, schedulePickup);
-router.post("/:id/shipments/:operationId/tracking-sync", ...adminOrderWrite, syncTracking);
-router.post("/:id/shipments/:operationId/exception", ...adminOrderWrite, recordDeliveryException);
+router.get("/:id/shipments/charges", authMiddleware, adminMiddleware, validateOrderId, getOrderShipmentCharges);
 
 // POST /api/orders/webhook           — Razorpay Webhook handler (public callback with signature verification)
 router.post("/webhook", handleRazorpayWebhook);
@@ -110,6 +71,9 @@ router.get("/customer/:emailOrPhone", authMiddleware, validateCustomerOrderLooku
     }
     next();
 }, getOrdersByCustomer);
+
+// POST /api/orders/:id/cancel-request — customer-only pre-pickup cancellation request
+router.post("/:id/cancel-request", authMiddleware, customerOnly, validateOrderId, adminWriteRateLimiter, requestOrderCancellation);
 
 // GET /api/orders/:id/tracking        — owner-scoped canonical delivery tracking view
 router.get("/:id/tracking", validateOrderId, authMiddleware, getOrderTracking);

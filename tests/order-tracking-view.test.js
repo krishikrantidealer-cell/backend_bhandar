@@ -2,13 +2,13 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { buildCustomerTrackingView } = require("../src/services/orderTrackingService");
 
-test("a confirmed order is visible while its initial tracking state is still order placed", () => {
+test("customer tracking simplifies a confirmed order to Processing", () => {
     const result = buildCustomerTrackingView({
         _id: "order",
         overallStatus: "CONFIRMED",
         trackingState: { canonicalStatus: "ORDER_PLACED" },
     });
-    assert.equal(result.status, "CONFIRMED");
+    assert.equal(result.status, "PROCESSING");
 });
 
 test("customer tracking exposes only the carrier and AWB of a booked shipment", () => {
@@ -27,7 +27,7 @@ test("customer tracking exposes only the carrier and AWB of a booked shipment", 
     assert.deepEqual(result.shipments, [{ carrier: "Courier", trackingNumber: "123" }]);
 });
 
-test("a cancelled carrier shipment shows a delivery issue without cancelling the order", () => {
+test("a cancelled carrier shipment shows a simple shipment notice without cancelling the order", () => {
     const order = {
         _id: "order",
         overallStatus: "CONFIRMED",
@@ -35,7 +35,7 @@ test("a cancelled carrier shipment shows a delivery issue without cancelling the
         fulfillments: [{ shipments: [{ bookingState: "CANCELLED", awbCode: "123" }] }],
     };
     const result = buildCustomerTrackingView(order);
-    assert.equal(result.status, "DELIVERY_ISSUE");
+    assert.equal(result.status, "PROCESSING");
     assert.equal(result.label, "Shipment cancelled");
     assert.equal(result.shipmentCancelled, true);
     assert.deepEqual(result.shipments, []);
@@ -45,4 +45,22 @@ test("a cancelled carrier shipment shows a delivery issue without cancelling the
     assert.equal(buildCustomerTrackingView(order).shipmentCancelled, false);
     order.overallStatus = "CANCELLED";
     assert.equal(buildCustomerTrackingView(order).status, "CANCELLED");
+});
+
+test("customer tracking maps carrier exceptions and RTO to the simple order statuses", () => {
+    const issue = buildCustomerTrackingView({
+        _id: "issue", overallStatus: "SHIPPED",
+        trackingState: { canonicalStatus: "DELIVERY_ISSUE", timeline: [{ status: "DELIVERY_ISSUE" }] },
+    });
+    assert.equal(issue.status, "SHIPPED");
+    assert.equal(issue.label, "Shipped");
+    assert.equal(issue.timeline[0].status, "SHIPPED");
+
+    const rto = buildCustomerTrackingView({
+        _id: "rto", overallStatus: "SHIPPED",
+        trackingState: { canonicalStatus: "RETURN_TO_ORIGIN", timeline: [{ status: "RETURN_TO_ORIGIN" }] },
+    });
+    assert.equal(rto.status, "RTO");
+    assert.equal(rto.label, "Returning to seller");
+    assert.equal(rto.timeline[0].status, "RTO");
 });

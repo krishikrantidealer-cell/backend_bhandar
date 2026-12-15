@@ -32,6 +32,7 @@ const ShipmentOperationSchema = new mongoose.Schema({
     providerOrderId: { type: String, default: null, trim: true, maxlength: 120 },
     providerShipmentId: { type: String, default: null, trim: true, maxlength: 120 },
     awbCode: { type: String, default: null, trim: true, maxlength: 120 },
+    cancellationRequestedAt: { type: Date, default: null },
     courierId: { type: String, default: null, trim: true, maxlength: 64 },
     carrier: { type: String, default: null, trim: true, maxlength: 120 },
     labelUrl: { type: String, default: null, trim: true, maxlength: 1000 },

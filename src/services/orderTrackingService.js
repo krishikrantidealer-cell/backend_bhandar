@@ -7,7 +7,7 @@ const CANONICAL_TRACKING_META = Object.freeze({
     DELIVERED: { label: "Delivered", message: "Delivered" },
     DELIVERY_ISSUE: { label: "Delivery Issue", message: "Carrier could not deliver yet" },
     RETURN_TO_ORIGIN: { label: "Return to Origin", message: "Being returned to warehouse" },
-    CANCELLED: { label: "Cancelled", message: "Cancelled by support" },
+    CANCELLED: { label: "Cancelled", message: "Cancelled" },
 });
 
 const CANONICAL_STATUSES = Object.keys(CANONICAL_TRACKING_META);
@@ -54,10 +54,15 @@ const SHIPROCKET_STATUS_MAP = Object.freeze({
 const VELOCITY_STATUS_MAP = Object.freeze({
     NEW: "PROCESSING",
     CREATED: "PROCESSING",
+    PENDING: "PROCESSING",
+    PROCESSING: "PROCESSING",
     AWB_ASSIGNED: "PROCESSING",
     LABEL_GENERATED: "PROCESSING",
+    // Velocity allows cancellation after AWB assignment / pickup scheduling until the parcel is actually picked up.
     PICKUP_SCHEDULED: "PROCESSING",
+    NOT_PICKED: "PROCESSING",
     READY_FOR_PICKUP: "PROCESSING",
+    READY_TO_SHIP: "PROCESSING",
     MANIFESTED: "PROCESSING",
     PICKED_UP: "SHIPPED",
     IN_TRANSIT: "SHIPPED",
@@ -67,6 +72,11 @@ const VELOCITY_STATUS_MAP = Object.freeze({
     DELIVERED: "DELIVERED",
     DELIVERED_TO_RECEIVER: "DELIVERED",
     NDR: "DELIVERY_ISSUE",
+    NDR_RAISED: "DELIVERY_ISSUE",
+    NEED_ATTENTION: "DELIVERY_ISSUE",
+    REATTEMPT_DELIVERY: "DELIVERY_ISSUE",
+    LOST: "DELIVERY_ISSUE",
+    EXTERNALLY_FULFILLED: "SHIPPED",
     UNDELIVERED: "DELIVERY_ISSUE",
     DELIVERY_FAILED: "DELIVERY_ISSUE",
     DELIVERY_ATTEMPT_FAILED: "DELIVERY_ISSUE",
@@ -75,7 +85,12 @@ const VELOCITY_STATUS_MAP = Object.freeze({
     RTO: "RETURN_TO_ORIGIN",
     RTO_INITIATED: "RETURN_TO_ORIGIN",
     RTO_IN_TRANSIT: "RETURN_TO_ORIGIN",
+    RTO_OUT_FOR_DELIVERY: "RETURN_TO_ORIGIN",
     RTO_DELIVERED: "RETURN_TO_ORIGIN",
+    RTO_CANCELLED: "RETURN_TO_ORIGIN",
+    RTO_NEED_ATTENTION: "RETURN_TO_ORIGIN",
+    RTO_LOST: "RETURN_TO_ORIGIN",
+    DAMAGED: "DELIVERY_ISSUE",
 });
 
 function normalizeRawStatus(raw) {
@@ -103,11 +118,11 @@ function canTransitionCanonical(currentStatus, nextStatus) {
     if (TERMINAL_STATUSES.has(currentStatus)) return false;
 
     if (nextStatus === "CANCELLED") {
-        // Cancellation is controlled by Admin offline case workflow, never by carrier webhook alone.
+        // A carrier status can label its shipment cancelled; only the order-cancel path cancels the order itself.
         return true;
     }
     if (nextStatus === "RETURN_TO_ORIGIN") {
-        return ["SHIPPED", "OUT_FOR_DELIVERY", "DELIVERY_ISSUE"].includes(currentStatus);
+        return ["PROCESSING", "SHIPPED", "OUT_FOR_DELIVERY", "DELIVERY_ISSUE"].includes(currentStatus);
     }
     if (nextStatus === "DELIVERY_ISSUE") {
         return ["SHIPPED", "OUT_FOR_DELIVERY"].includes(currentStatus);
@@ -189,17 +204,36 @@ function deriveCanonicalStatusFromOrder(order) {
     return "ORDER_PLACED";
 }
 
+function customerStatus(canonicalStatus) {
+    if (canonicalStatus === "ORDER_PLACED") return "PENDING";
+    if (canonicalStatus === "CONFIRMED" || canonicalStatus === "PROCESSING") return "PROCESSING";
+    if (canonicalStatus === "DELIVERY_ISSUE") return "SHIPPED";
+    if (canonicalStatus === "RETURN_TO_ORIGIN") return "RTO";
+    return canonicalStatus;
+}
+
+const CUSTOMER_STATUS_META = Object.freeze({
+    PENDING: { label: "Pending", message: "Order received" },
+    PROCESSING: { label: "Processing", message: "Being prepared" },
+    SHIPPED: { label: "Shipped", message: "Handed to the carrier" },
+    OUT_FOR_DELIVERY: { label: "Out for delivery", message: "Out for delivery" },
+    DELIVERED: { label: "Delivered", message: "Delivered" },
+    CANCELLED: { label: "Cancelled", message: "Order cancelled" },
+    RTO: { label: "Returning to seller", message: "The shipment is returning to the seller" },
+});
+
 function buildCustomerTrackingView(order) {
     const orderStatus = deriveCanonicalStatusFromOrder(order);
+    const visibleOrderStatus = customerStatus(orderStatus);
     const shipments = (order.fulfillments || []).flatMap(fulfillment => fulfillment.shipments || []);
     const cancelledShipment = shipments.find(shipment => shipment.bookingState === "CANCELLED");
     const showShipmentCancellation = cancelledShipment
         && !["DELIVERED", "CANCELLED"].includes(orderStatus)
         && !shipments.some(shipment => shipment.bookingState === "BOOKED");
-    const status = showShipmentCancellation ? "DELIVERY_ISSUE" : orderStatus;
+    const status = showShipmentCancellation ? "PROCESSING" : visibleOrderStatus;
     const meta = showShipmentCancellation
         ? { label: "Shipment cancelled", message: "The courier shipment was cancelled. Your order is still active." }
-        : CANONICAL_TRACKING_META[status] || CANONICAL_TRACKING_META.ORDER_PLACED;
+        : CUSTOMER_STATUS_META[status] || CUSTOMER_STATUS_META.PENDING;
     const storedTimeline = Array.isArray(order?.trackingState?.timeline) && order.trackingState.timeline.length > 0
         ? order.trackingState.timeline
         : [{
@@ -208,6 +242,11 @@ function buildCustomerTrackingView(order) {
             occurredAt: order?.trackingState?.lastEventAt || order?.placedAt || order?.createdAt || new Date(),
         }];
 
+    const reverse = order.velocityReverseTracking;
+    const reverseKind = reverse?.kind === "exchange" ? "Exchange" : "Return";
+    const reverseLabel = reverse && (/delivered$/i.test(reverse.status) ? `${reverseKind} received`
+        : /cancelled$|rejected$/i.test(reverse.status) ? `${reverseKind} cancelled` : `${reverseKind} in progress`);
+
     return {
         orderId: String(order._id),
         orderNumber: order.orderNumber,
@@ -215,6 +254,17 @@ function buildCustomerTrackingView(order) {
         label: meta.label,
         message: meta.message,
         shipmentCancelled: Boolean(showShipmentCancellation),
+        ...(order.customerCancellationRequest?.status && order.customerCancellationRequest.status !== "NONE"
+            ? {
+                cancellationRequest: {
+                    status: order.customerCancellationRequest.status,
+                    reason: order.customerCancellationRequest.reason || null,
+                    requestedAt: order.customerCancellationRequest.requestedAt || null,
+                    resolvedAt: order.customerCancellationRequest.resolvedAt || null,
+                },
+            }
+            : {}),
+        ...(reverseLabel ? { reverseLabel } : {}),
         placedAt: order.placedAt || order.createdAt || null,
         updatedAt: (showShipmentCancellation && cancelledShipment.lastTrackingUpdateAt)
             || order?.trackingState?.lastEventAt || order.updatedAt || order.placedAt || null,
@@ -224,15 +274,21 @@ function buildCustomerTrackingView(order) {
                 .map(shipment => ({ carrier: shipment.carrier, trackingNumber: shipment.awbCode }))
         ),
         timeline: [...storedTimeline, ...(showShipmentCancellation ? [{
-            status,
-            ...meta,
+            status: "PROCESSING",
+            label: "Shipment cancelled",
+            message: "Your order is still active.",
             occurredAt: cancelledShipment.lastTrackingUpdateAt || order.updatedAt,
-        }] : [])].map(entry => ({
-            status: entry.status,
-            label: entry.label || CANONICAL_TRACKING_META[entry.status]?.label || entry.status,
-            message: entry.message || CANONICAL_TRACKING_META[entry.status]?.message || "",
-            occurredAt: entry.occurredAt,
-        })),
+        }] : [])].map(entry => {
+            if (entry.label === "Shipment cancelled") return entry;
+            const simpleStatus = customerStatus(entry.status);
+            const simpleMeta = CUSTOMER_STATUS_META[simpleStatus] || CUSTOMER_STATUS_META.PENDING;
+            return {
+                status: simpleStatus,
+                label: simpleMeta.label,
+                message: simpleMeta.message,
+                occurredAt: entry.occurredAt,
+            };
+        }),
     };
 }
 

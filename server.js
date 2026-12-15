@@ -156,6 +156,7 @@ const start = async () => {
         await reconcilePendingRazorpayRefunds().catch(error => {
             logger.error("orders.refund_reconciliation_sweep_failed", { errorName: error?.name });
         });
+        if (shuttingDown) return;
         reservationSweep = setInterval(() => {
             if (reservationSweepRunning) return;
             reservationSweepRunning = (async () => {
