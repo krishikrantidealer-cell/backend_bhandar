@@ -146,9 +146,15 @@ async function isMediaStillReferenced(_job, canonicalUrl) {
         check(Order, ["items.productSnapshot.imageObjectName"]),
     ]);
     if (references.some(Boolean)) return true;
-    const rows = await Blog.find({ $or: [{ "featuredImage.url": match }, { "content.body": { $exists: true } }] })
-        .select("featuredImage.url content.body").lean();
-    return rows.some(blog => collectBlogImageUrls(blog).some(url => canonicalTaxonomyImage(url) === canonicalUrl));
+    if (await Blog.exists({ "featuredImage.url": match })) return true;
+    // Inline images can be nested in rich content. Stream the projection so
+    // cleanup does not load every article into memory. Query failure aborts deletion.
+    const rows = Blog.find({ "content.body": { $exists: true } })
+        .select("content.body").maxTimeMS(5000).lean().cursor({ batchSize: 32 });
+    for await (const blog of rows) {
+        if (collectBlogImageUrls(blog).some(url => canonicalTaxonomyImage(url) === canonicalUrl)) return true;
+    }
+    return false;
 }
 
 async function cleanupAdminMediaBatch(limit = MAX_CLEANUP_BATCH) {

@@ -11,6 +11,16 @@ const AdminMediaCleanup = require("../src/models/AdminMediaCleanup");
 const gcs = require("../src/config/gcs");
 const { collectBlogImageUrls, collectReplacedMediaKeys, enqueueCategoryMediaCleanup, enqueueBlogMediaCleanup, registerStagedBlogMedia, cleanupAdminMediaBatch } = require("../src/services/adminMediaLifecycle");
 
+function mockBlogReferences(t, rows = []) {
+    t.mock.method(Blog, "exists", async () => null);
+    t.mock.method(Blog, "find", () => ({
+        select() { return this; },
+        maxTimeMS() { return this; },
+        lean() { return this; },
+        cursor() { return rows; }
+    }));
+}
+
 const oldUrl = "https://storage.googleapis.com/krishi-bhandar-products-media-us/categories/categories_main/11111111-1111-1111-1111-111111111111.webp";
 const newUrl = "https://storage.googleapis.com/krishi-bhandar-products-media-us/categories/categories_main/22222222-2222-2222-2222-222222222222.webp";
 const oldBlogUrl = "https://storage.googleapis.com/krishi-bhandar-blogs-media-us/blogs_main_image/11111111-1111-1111-1111-111111111111.webp";
@@ -20,7 +30,7 @@ function mockUnreferencedMedia(t, except) {
     for (const model of [Category, Collection, Banner, Product, Order]) {
         if (model !== except) t.mock.method(model, "exists", async () => null);
     }
-    if (Blog !== except) t.mock.method(Blog, "find", () => ({ select: () => ({ lean: async () => [] }) }));
+    if (Blog !== except) mockBlogReferences(t);
 }
 
 test("category cleanup queues only replaced, valid category assets", () => {
@@ -121,7 +131,7 @@ test("blog cleanup worker deletes only after checking featured and inline refere
         _id: new mongoose.Types.ObjectId(), mediaType: "BLOG", objectName: "blogs_main_image/11111111-1111-1111-1111-111111111111.webp", cleanupAttempts: 0
     }));
     t.mock.method(AdminMediaCleanup, "updateOne", async () => ({ acknowledged: true }));
-    t.mock.method(Blog, "find", () => ({ select: () => ({ lean: async () => [{ featuredImage: { url: newBlogUrl }, content: { body: { type: "doc", content: [] } } }] }) }));
+    mockBlogReferences(t, [{ featuredImage: { url: newBlogUrl }, content: { body: { type: "doc", content: [] } } }]);
     if (!gcs.blogBucket) return;
     t.mock.method(gcs.blogBucket, "file", () => ({ async delete() { deleted = true; } }));
     assert.equal(await cleanupAdminMediaBatch(1), 1);
@@ -135,7 +145,7 @@ test("blog cleanup retains an object while any blog still references it inline",
         _id: new mongoose.Types.ObjectId(), mediaType: "BLOG", objectName: "blogs_main_image/11111111-1111-1111-1111-111111111111.webp", cleanupAttempts: 0
     }));
     t.mock.method(AdminMediaCleanup, "updateOne", async () => ({ acknowledged: true }));
-    t.mock.method(Blog, "find", () => ({ select: () => ({ lean: async () => [{ content: { body: { type: "doc", content: [{ type: "image", attrs: { src: oldBlogUrl } }] } } }] }) }));
+    mockBlogReferences(t, [{ content: { body: { type: "doc", content: [{ type: "image", attrs: { src: oldBlogUrl } }] } } }]);
     if (!gcs.blogBucket) return;
     t.mock.method(gcs.blogBucket, "file", () => ({ async delete() { deleted = true; } }));
     assert.equal(await cleanupAdminMediaBatch(1), 1);

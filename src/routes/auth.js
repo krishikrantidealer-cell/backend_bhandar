@@ -3,7 +3,7 @@ const router = express.Router();
 const { sendOtp, verifyOtp, refreshCustomerSession, adminLogin, getAdminSession, adminLogout, changeAdminPassword, requestAdminPasswordReset,
     resetAdminPassword, customerPasswordLogin, requestPasswordReset, resetPassword, logout, logoutAll } = require("../controllers/authController");
 const { authMiddleware, optionalAuthMiddleware, adminMiddleware } = require("../middleware/auth");
-const { otpRateLimiter, otpVerifyRateLimiter, refreshRateLimiter, authAttemptRateLimiter, adminAuthRateLimiter } = require("../middleware/rateLimiter");
+const { otpRateLimiter, otpVerifyRateLimiter, refreshRateLimiter, authAttemptRateLimiter, adminAuthRateLimiter, adminAuthIpRateLimiter } = require("../middleware/rateLimiter");
 const validateRequest = require("../middleware/validateRequest");
 
 const normalizeOtpPhone = (req, res, next) => {
@@ -30,14 +30,15 @@ const validateVerifyOtp = validateRequest({ body: {
 
 const adminEmail = { type: "string", required: true, maxLength: 254, pattern: /^[^\s@]+@[^\s@]+\.[^\s@]+$/ };
 const adminPassword = { type: "string", required: true, nonEmpty: true, maxLength: 72 };
+const commonAdminPasswords = new Set(["password", "password1", "password123", "12345678", "123456789", "abcdefgh", "qwerty123", "admin123"]);
 const validateNewAdminPassword = (req, res, next) => {
     const { password } = req.body;
     const length = [...password].length;
-    if (length < 4 || length > 8) {
-        return res.status(400).json({ success: false, message: "Password must be 4 to 8 characters" });
+    if (length < 8) {
+        return res.status(400).json({ success: false, message: "Password must be at least 8 characters" });
     }
-    if (length === 8 && (/^\p{L}+$/u.test(password) || /^\p{Nd}+$/u.test(password))) {
-        return res.status(400).json({ success: false, message: "An 8-character password cannot be all letters or all digits" });
+    if (commonAdminPasswords.has(password.toLowerCase())) {
+        return res.status(400).json({ success: false, message: "Choose a less common password" });
     }
     return next();
 };
@@ -54,17 +55,17 @@ router.post("/login", validateRequest({ body: {
     email: adminEmail,
     password: adminPassword,
     rememberMe: { type: ["boolean", "string"], enum: [true, false, "true", "false"] },
-} }), validateAdminPasswordBytes, adminAuthRateLimiter("login"), adminLogin);
+} }), validateAdminPasswordBytes, adminAuthIpRateLimiter("login"), adminAuthRateLimiter("login"), adminLogin);
 router.get("/admin/me", authMiddleware, adminMiddleware, getAdminSession);
 router.post("/admin/logout", authMiddleware, adminMiddleware, adminLogout);
 router.post("/admin/change-password", authMiddleware, adminMiddleware, validateRequest({ body: {
     currentPassword: adminPassword, password: adminPassword
 } }), validateNewAdminPassword, validateAdminPasswordBytes, adminAuthRateLimiter("change-password"), changeAdminPassword);
 router.post("/admin/forgot-password", validateRequest({ body: { email: adminEmail } }),
-    adminAuthRateLimiter("forgot-password", 3), requestAdminPasswordReset);
+    adminAuthIpRateLimiter("forgot-password"), adminAuthRateLimiter("forgot-password", 3), requestAdminPasswordReset);
 router.post("/admin/reset-password", validateRequest({ body: {
     email: adminEmail, token: { type: "string", required: true, pattern: /^[A-Za-z0-9_-]{43}$/ }, password: adminPassword
-} }), validateNewAdminPassword, adminAuthRateLimiter("reset-password"), resetAdminPassword);
+} }), validateNewAdminPassword, validateAdminPasswordBytes, adminAuthIpRateLimiter("reset-password"), adminAuthRateLimiter("reset-password"), resetAdminPassword);
 router.post("/customer-login", validateRequest({ body: {
     email: { type: "string", required: true, nonEmpty: true, maxLength: 254 },
     password: { type: "string", required: true, nonEmpty: true, maxLength: 200 },

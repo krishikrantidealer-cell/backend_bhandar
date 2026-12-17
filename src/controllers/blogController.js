@@ -2,23 +2,44 @@ const Blog = require("../models/Blog");
 const Product = require("../models/Product");
 const mongoose = require("mongoose");
 const { createHash, randomUUID } = require("node:crypto");
-const { getRedisClient } = require("../config/redis");
+const { getRedisClient, isRedisReady } = require("../config/redis");
+const { redisDeadline, invalidatePublic } = require("../services/publicCache");
 const { canonicalCatalogImage, signCatalogImage } = require("../config/gcs");
 const { attachAdminMedia, enqueueBlogMediaCleanup, cleanupAdminMediaBatch } = require("../services/adminMediaLifecycle");
 const logger = require("../config/logger");
 
+async function mapInBatches(values, mapper, size = 8) {
+    const result = [];
+    for (let index = 0; index < values.length; index += size) {
+        result.push(...await Promise.all(values.slice(index, index + size).map(mapper)));
+    }
+    return result;
+}
+
 async function withBlogImages(blog) {
     const row = blog.toObject?.() ?? { ...blog };
+    const sources = new Set();
+    if (row.featuredImage?.url) sources.add(row.featuredImage.url);
+    const collect = node => {
+        if (!node || typeof node !== "object") return;
+        if (node.type === "image" && node.attrs?.src) sources.add(node.attrs.src);
+        if (Array.isArray(node.content)) node.content.forEach(collect);
+    };
+    collect(row.content?.body);
+    const urls = [...sources];
+    const signed = await mapInBatches(urls, value => signCatalogImage(value));
+    const links = new Map(urls.map((value, index) => [value, signed[index]]));
     if (row.featuredImage?.url) {
-        row.featuredImage = { ...row.featuredImage, url: await signCatalogImage(row.featuredImage.url) };
+        row.featuredImage = { ...row.featuredImage, url: links.get(row.featuredImage.url) };
     }
     if (row.content?.body) {
-        const mapNode = async node => {
-            if (node.type === "image") return { ...node, attrs: { ...node.attrs, src: await signCatalogImage(node.attrs?.src) } };
-            if (Array.isArray(node.content)) return { ...node, content: await Promise.all(node.content.map(mapNode)) };
+        const mapNode = node => {
+            if (!node || typeof node !== "object") return node;
+            if (node.type === "image" && links.has(node.attrs?.src)) return { ...node, attrs: { ...node.attrs, src: links.get(node.attrs.src) } };
+            if (Array.isArray(node.content)) return { ...node, content: node.content.map(mapNode) };
             return node;
         };
-        row.content = { ...row.content, body: await mapNode(row.content.body) };
+        row.content = { ...row.content, body: mapNode(row.content.body) };
     }
     return row;
 }
@@ -32,17 +53,17 @@ const BLOG_CACHE_GENERATION = "cache:blogs:v2:generation";
 let cacheUnavailableUntil = 0;
 
 async function getCachedOrLoad(cacheScope, parameters, loader) {
-    if (Date.now() < cacheUnavailableUntil) return loader();
+    if (Date.now() < cacheUnavailableUntil || !isRedisReady()) return loader();
     const digest = createHash("sha256").update(JSON.stringify(parameters)).digest("hex");
     let redis, key;
     try {
         redis = await getRedisClient();
-        const generation = await redis.get(BLOG_CACHE_GENERATION) || "initial";
+        const generation = await redisDeadline(() => redis.get(BLOG_CACHE_GENERATION)) || "initial";
         key = `cache:blogs:v2:${generation}:${cacheScope}:${digest}`;
-        const cached = await redis.get(key);
+        const cached = await redisDeadline(() => redis.get(key));
         cacheUnavailableUntil = 0;
         if (cached) {
-            try { return JSON.parse(cached); } catch { await redis.del(key); }
+            try { return JSON.parse(cached); } catch { await redisDeadline(() => redis.del(key)); }
         }
     } catch (_) {
         cacheUnavailableUntil = Date.now() + 30_000;
@@ -58,7 +79,7 @@ async function getCachedOrLoad(cacheScope, parameters, loader) {
             const ttl = upcoming
                 ? Math.min(BLOG_CACHE_TTL_SECONDS, Math.floor((upcoming.publishedAt - Date.now()) / 1000))
                 : BLOG_CACHE_TTL_SECONDS;
-            if (ttl > 0) await redis.setEx(key, ttl, serialized);
+            if (ttl > 0) await redisDeadline(() => redis.setEx(key, ttl, serialized));
             cacheUnavailableUntil = 0;
         }
         catch (_) { cacheUnavailableUntil = Date.now() + 30_000; /* Cache write failure does not fail a public read. */ }
@@ -69,11 +90,12 @@ async function getCachedOrLoad(cacheScope, parameters, loader) {
 async function invalidateBlogCache() {
     try {
         const redis = await getRedisClient();
-        await redis.setEx(BLOG_CACHE_GENERATION, 86400, randomUUID());
+        await redisDeadline(() => redis.setEx(BLOG_CACHE_GENERATION, 86400, randomUUID()));
         cacheUnavailableUntil = 0;
     } catch {
         cacheUnavailableUntil = Date.now() + BLOG_CACHE_TTL_SECONDS * 1000;
     }
+    await invalidatePublic("blogs");
 }
 
 function parsePagination(req) {
@@ -110,7 +132,7 @@ const listPublishedBlogs = async (req, res, next) => {
                 : [];
             return { success: true, blogs, data: blogs, page, size, total, pages: Math.ceil(total / size) };
         });
-        const blogs = await Promise.all(payload.blogs.map(withBlogImages));
+        const blogs = await mapInBatches(payload.blogs, withBlogImages, 4);
         return res.json({ ...payload, blogs, data: blogs });
     } catch (error) { return next(error); }
 };
@@ -158,7 +180,7 @@ const getPublishedBlog = async (req, res, next) => {
         });
         if (!payload) return res.status(404).json({ success: false, message: "Published blog not found" });
         const [blog, relatedBlogs] = await Promise.all([
-            withBlogImages(payload.blog), Promise.all(payload.relatedBlogs.map(withBlogImages))
+            withBlogImages(payload.blog), mapInBatches(payload.relatedBlogs, withBlogImages, 4)
         ]);
         return res.json({ ...payload, blog, data: blog, relatedBlogs });
     } catch (error) { return next(error); }
@@ -259,7 +281,7 @@ const listAdminBlogs = withAdminBlog(async (req, res) => {
             .select("_id __v title slug summary category tags isFeatured featuredImage author crop readTime publishedAt updatedAt statusHistory")
             .sort({ updatedAt: -1, _id: -1 }).skip(skip).limit(size).lean()
         : [];
-    return res.json({ success: true, blogs: await Promise.all(blogs.map(withBlogImages)), total, page, size, pages: Math.ceil(total / size) });
+    return res.json({ success: true, blogs: await mapInBatches(blogs, withBlogImages, 4), total, page, size, pages: Math.ceil(total / size) });
 });
 const getAdminBlog = withAdminBlog(async (_req, res, blog) => res.json({ success: true, blog: await withBlogImages(blog) }));
 const createBlog = withAdminBlog(async (req, res) => {

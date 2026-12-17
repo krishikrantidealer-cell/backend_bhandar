@@ -79,6 +79,42 @@ function getAdminResetEmailConfig(env = process.env) {
     }
 }
 
+const DEFAULT_CONTACT_TO_EMAIL = "ashutoshshrivastav1009@gmail.com";
+const simpleEmailPattern = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
+
+function getContactEmailConfig(env = process.env) {
+    const smtpUrl = firstConfigured(env.CONTACT_SMTP_URL, env.ADMIN_RESET_SMTP_URL);
+    const from = firstConfigured(env.CONTACT_FROM_EMAIL, env.ADMIN_RESET_FROM_EMAIL);
+    const to = firstConfigured(env.CONTACT_TO_EMAIL) || DEFAULT_CONTACT_TO_EMAIL;
+    if (!smtpUrl || !from) return null;
+    try {
+        const smtp = new URL(smtpUrl);
+        if (!["smtp:", "smtps:"].includes(smtp.protocol) || !smtp.hostname || smtp.search || smtp.hash
+            || (smtp.pathname && smtp.pathname !== "/") || Boolean(smtp.username) !== Boolean(smtp.password)
+            || !simpleEmailPattern.test(from) || !simpleEmailPattern.test(to)) {
+            throw new Error();
+        }
+        const secure = smtp.protocol === "smtps:";
+        const auth = smtp.username ? { user: decodeURIComponent(smtp.username), pass: decodeURIComponent(smtp.password) } : undefined;
+        return {
+            from,
+            to,
+            transport: {
+                host: smtp.hostname,
+                port: Number(smtp.port || (secure ? 465 : 587)),
+                secure,
+                requireTLS: !secure,
+                auth,
+                connectionTimeout: 5000,
+                greetingTimeout: 5000,
+                socketTimeout: 10000,
+            },
+        };
+    } catch {
+        throw new Error("Configure valid CONTACT_SMTP_URL, CONTACT_FROM_EMAIL, and CONTACT_TO_EMAIL values");
+    }
+}
+
 function validateRuntimeConfig(env = process.env) {
     const trustProxy = getTrustProxySetting(env);
     getAdminResetEmailConfig(env);
@@ -416,6 +452,7 @@ function getShippingOperationsStatus(env = process.env) {
 module.exports = {
     validateRuntimeConfig,
     getAdminResetEmailConfig,
+    getContactEmailConfig,
     getTrustProxySetting,
     getShippingQuoteConfig,
     getShippingQuoteStatus,

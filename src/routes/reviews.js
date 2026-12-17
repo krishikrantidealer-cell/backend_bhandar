@@ -44,11 +44,12 @@ const validateAdminReviewQuery = validateRequest({ query: {
     limit: { type: "integer", min: 1, max: 50 },
     status: { type: "string", enum: ["PENDING", "APPROVED", "REJECTED"] },
     productId: { type: "string", pattern: /^[a-fA-F0-9]{24}$/ },
-    rating: { type: "integer", min: 1, max: 5 }
+    rating: { type: "integer", min: 1, max: 5 },
+    search: { type: "string", maxLength: 100 }
 } });
 
 router.get("/eligibility", authMiddleware, customerOnly, allowQueryKeys("productId"), validateEligibilityQuery, reviewController.getReviewEligibility);
-router.get("/admin", authMiddleware, adminMiddleware, allowQueryKeys("page", "limit", "status", "productId", "rating"), validateAdminReviewQuery, reviewController.getAdminReviews);
+router.get("/admin", authMiddleware, adminMiddleware, allowQueryKeys("page", "limit", "status", "productId", "rating", "search"), validateAdminReviewQuery, reviewController.getAdminReviews);
 const publicReviewCache = cachePublic("reviews", 15);
 router.get("/", validateReviewQuery, (req, res, next) => {
     res.vary("Authorization");

@@ -75,10 +75,15 @@ async function matchingCartLines(cart, key) {
 // Calculate from current catalog records; calculated values are never
 // persisted in the Cart document.
 async function recalculateCart(cart, catalog = null) {
+    if (!catalog) {
+        const products = await Product.find({ _id: { $in: [...new Set(cart.items.map(item => String(item.productId)))] } })
+            .select("status isDeleted variants").lean();
+        catalog = new Map(products.map(product => [String(product._id), product]));
+    }
     let subtotalPaise = 0;
     const variants = [];
     for (const item of cart.items) {
-        const product = catalog ? catalog.get(String(item.productId)) : await Product.findById(item.productId).lean();
+        const product = catalog.get(String(item.productId));
         if (!product || product.status !== "ACTIVE" || product.isDeleted) throw cartError("A product in your cart is no longer available. Remove it and add the product again.");
         const variant = product.variants?.find(v => String(v._id) === String(item.variantId));
         if (!variant || !variant.isActive) throw cartError("A product pack in your cart is no longer available. Remove it and add the pack again.");
@@ -101,7 +106,10 @@ async function buildCartData(cart) {
     const raw = cart.toObject({ virtuals: false });
     const products = await Product.find({ _id: { $in: raw.items.map(item => item.productId) } }).select("title slug productImages status isDeleted variants").lean();
     const { withGallery } = catalogImageDelivery({ optional: true });
-    const withImages = await Promise.all(products.map(withGallery));
+    const withImages = [];
+    for (let index = 0; index < products.length; index += 8) {
+        withImages.push(...await Promise.all(products.slice(index, index + 8).map(withGallery)));
+    }
     const byId = new Map(withImages.map(product => [String(product._id), product]));
     const items = raw.items.map(item => {
         const product = byId.get(String(item.productId));
@@ -656,6 +664,9 @@ const updateCartItem = async (req, res, next) => {
 
             if (parsedQuantity === 0) {
                 cart.items.splice(itemIndex, 1);
+            } else if (parsedQuantity < cart.items[itemIndex].quantity) {
+                // Allow reductions even when a pack or another cart line is unavailable.
+                cart.items[itemIndex].quantity = parsedQuantity;
             } else {
                 const item = cart.items[itemIndex];
                 const product = await Product.findById(item.productId);
@@ -666,13 +677,15 @@ const updateCartItem = async (req, res, next) => {
                 if (!product || product.status !== "ACTIVE" || product.isDeleted || !variant || stock === null) {
                     return res.status(409).json({ success: false, message: "Product pack stock is unavailable; please remove it and try again" });
                 }
+                if (!Number.isFinite(variant.displayRate) || variant.displayRate < 0) {
+                    return res.status(409).json({ success: false, message: "Product pack price is unavailable; please try again later" });
+                }
                 if (parsedQuantity > stock) {
                     return res.status(409).json({ success: false, message: `Only ${stock} pack${stock === 1 ? "" : "s"} available` });
                 }
                 cart.items[itemIndex].quantity = parsedQuantity;
             }
 
-            if (parsedQuantity !== 0) await recalculateCart(cart);
             try {
                 await cart.save();
                 const populatedCart = await buildCartData(cart);

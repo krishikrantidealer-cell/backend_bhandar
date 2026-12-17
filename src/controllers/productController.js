@@ -92,6 +92,17 @@ function productWritePayload(body) {
     return { ...body };
 }
 
+function requireVariantDimensions(variant) {
+    const dimensions = variant.dimensions;
+    if (!dimensions || dimensions.unit !== "cm" ||
+        ["length", "width", "height"].some(key =>
+            typeof dimensions[key] !== "number" || !Number.isFinite(dimensions[key]) || dimensions[key] <= 0)) {
+        throw Object.assign(fail("Enter positive length, width and height in cm for each new variant"), {
+            code: "PRODUCT_DIMENSIONS_REQUIRED"
+        });
+    }
+}
+
 async function withGalleryLinks(product) {
     return catalogImageDelivery().withGallery(product);
 }
@@ -118,7 +129,7 @@ function normalizeGallery(images, existing = []) {
                 galleryFields.some(field => row[field] && canonicalCatalogImage(row[field]) === canonicalCatalogImage(image.originalObjectName))));
         if (image._id && !current) throw fail("Image ID does not belong to this product");
         if (current) seen.add(String(current._id));
-        const result = { ...current?.toObject(), ...image };
+        const result = { ...current?.toObject(), ...image, altText: "product image" };
         for (const field of galleryFields) {
             if (typeof result[field] === "string") result[field] = canonicalCatalogImage(result[field].trim());
         }
@@ -190,8 +201,8 @@ function publicProduct({
         _id, hsnCode, slug, handle: slug, title, description, brandName, technicalName,
         status, categoryId, assignedCollections, isFeatured, tags, averageRating, totalReviews, createdAt, updatedAt,
         productImages: [...productImages].sort((a, b) => a.displayOrder - b.displayOrder)
-            .map(({ _id, originalObjectName, midObjectName, lowObjectName, displayOrder, altText }) =>
-                ({ _id, originalObjectName, midObjectName, lowObjectName, displayOrder, altText })),
+            .map(({ _id, originalObjectName, midObjectName, lowObjectName, displayOrder }) =>
+                ({ _id, originalObjectName, midObjectName, lowObjectName, displayOrder, altText: "product image" })),
         variants: variants.filter(v => v.isActive).sort((a, b) => a.displayOrder - b.displayOrder)
             .map(v => publicVariant(v, badgeRoundingMode))
     };
@@ -550,6 +561,7 @@ async function createProduct(req, res, next) {
             payload.slug = slug;
         }
         payload.variants = payload.variants.map((variant, index) => {
+            requireVariantDimensions(variant);
             if (variant.stock !== undefined && variant.stock !== 0) {
                 throw fail("New variants start at zero stock; use the inventory adjustment endpoint after creation");
             }
@@ -592,6 +604,7 @@ async function updateProduct(req, res, next) {
             payload.variants = payload.variants.map(incoming => {
                 const prior = incoming._id ? previousVariants.get(String(incoming._id)) : null;
                 if (incoming._id && !prior) throw fail("Variant ID does not belong to this product");
+                if (!prior) requireVariantDimensions(incoming);
                 const stock = prior?.stock ?? 0;
                 if (incoming.stock !== undefined && Number(incoming.stock) !== stock) {
                     throw fail("Use the stock adjustment endpoint to change inventory", 409);

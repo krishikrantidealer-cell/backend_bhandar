@@ -1,6 +1,8 @@
 const express = require("express");
 const StorefrontRevision = require("../models/StorefrontRevision");
 const validateRequest = require("../middleware/validateRequest");
+const { contactEnquiryRateLimiter } = require("../middleware/rateLimiter");
+const { sendContactEnquiry } = require("../services/contactEnquiryService");
 const { signCatalogImage } = require("../config/gcs");
 
 const router = express.Router();
@@ -94,6 +96,30 @@ router.get("/pages/:slug", validateRequest({ params: {
     if (!page) return res.status(404).json({ success: false, message: "Published page not found" });
     const { slug, title, description, body } = page;
     return res.json({ success: true, revision: String(row._id), data: { slug, title, description, body, image: await image(page.image) } });
+});
+
+router.post("/contact", contactEnquiryRateLimiter, validateRequest({
+    body: {
+        name: { type: "string", required: true, nonEmpty: true, maxLength: 100 },
+        email: { type: "string", required: true, maxLength: 254, pattern: /^[^\s@]+@[^\s@]+\.[^\s@]+$/ },
+        phone: { type: "string", maxLength: 20, pattern: /^(?:[+\d\s()-]{7,20})?$/ },
+        message: { type: "string", required: true, minLength: 10, maxLength: 2000 },
+    }
+}), async (req, res, next) => {
+    try {
+        await sendContactEnquiry({
+            name: req.body.name.trim(),
+            email: req.body.email.trim(),
+            phone: typeof req.body.phone === "string" ? req.body.phone.trim() : "",
+            message: req.body.message.trim(),
+        });
+        return res.status(200).json({
+            success: true,
+            message: "Your enquiry has been sent successfully. We will get back to you shortly.",
+        });
+    } catch (error) {
+        return next(error);
+    }
 });
 
 module.exports = router;

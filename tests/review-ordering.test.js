@@ -4,7 +4,7 @@ const mongoose = require("mongoose");
 const Review = require("../src/models/Review");
 const Product = require("../src/models/Product");
 const Customer = require("../src/models/Customer");
-const { getReviews, createReview } = require("../src/controllers/reviewController");
+const { getReviews, createReview, getAdminReviews } = require("../src/controllers/reviewController");
 
 test("the signed-in customer's approved review comes first across pages", async t => {
     const productId = new mongoose.Types.ObjectId().toString();
@@ -79,4 +79,56 @@ test("a customer cannot submit a second review for the same product", async t =>
     }, error => { throw error; });
     assert.equal(status, 409);
     assert.equal(body.code, "REVIEW_ALREADY_EXISTS");
+});
+
+test("admin reviews endpoint supports search across review fields and product titles", async t => {
+    const productId = new mongoose.Types.ObjectId();
+    const customerId = new mongoose.Types.ObjectId();
+    const reviewId = new mongoose.Types.ObjectId();
+    let capturedFilter = null;
+
+    t.mock.method(Product, "find", (query) => ({
+        select() { return this; },
+        async lean() {
+            if (query?.title) return [{ _id: productId }];
+            return [{ _id: productId, title: "Humic Booster", slug: "humic-booster" }];
+        },
+    }));
+    t.mock.method(Review, "countDocuments", async (filter) => {
+        capturedFilter = filter;
+        return 1;
+    });
+    t.mock.method(Review, "find", () => ({
+        sort() { return this; },
+        skip() { return this; },
+        limit() { return this; },
+        async lean() {
+            return [{
+                _id: reviewId,
+                productId,
+                customerId,
+                firstName: "Asha",
+                lastName: "Patel",
+                rating: 5,
+                title: "Great yield",
+                comment: "Worked well on paddy crop.",
+                images: [],
+                status: "APPROVED",
+                createdAt: new Date("2026-12-01T10:00:00.000Z"),
+            }];
+        },
+    }));
+    t.mock.method(Customer, "find", () => ({ select() { return this; }, async lean() { return []; } }));
+
+    let body;
+    await getAdminReviews(
+        { query: { search: "humic", page: "1", limit: "10" } },
+        { set() {}, json(value) { body = value; } },
+        error => { throw error; }
+    );
+    assert.equal(body.success, true);
+    assert.equal(body.reviews.length, 1);
+    assert.equal(body.reviews[0].product.title, "Humic Booster");
+    assert.ok(Array.isArray(capturedFilter.$or));
+    assert.equal(capturedFilter.$or.length, 5);
 });

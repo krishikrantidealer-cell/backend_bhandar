@@ -3,6 +3,9 @@ const multer = require("multer");
 const logger = require("../config/logger");
 
 function normalizeError(err) {
+    if (err?.code === "PRODUCT_DIMENSIONS_REQUIRED" && err.statusCode === 400) {
+        return { status: 400, code: err.code, message: "Enter positive length, width and height in cm for each new variant" };
+    }
     if (err?.code === "REQUEST_VALIDATION") {
         return { status: 400, message: "Request validation failed", code: "REQUEST_VALIDATION", details: err.validationIssues };
     }
@@ -26,6 +29,9 @@ function normalizeError(err) {
         return { status: 400, message: "Invalid request data" };
     }
     if (err?.code === 11000) {
+        if (err.keyPattern?.slug) {
+            return { status: 409, code: "SLUG_ALREADY_EXISTS", message: "This URL slug is already in use. Choose another slug." };
+        }
         return { status: 409, message: "A record with these details already exists" };
     }
     if (err?.name === "VersionError") {

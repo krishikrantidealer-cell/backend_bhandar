@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const { authMiddleware } = require("../middleware/auth");
+const createCustomerRateLimiter = require("../middleware/customerRateLimiter");
 const validateRequest = require("../middleware/validateRequest");
 const {
     getCart,
@@ -18,6 +19,7 @@ router.use((_req, res, next) => { res.set("Cache-Control", "private, no-store");
 router.use(authMiddleware);
 router.use((req, res, next) => req.user?.role === "customer" ? next()
     : res.status(403).json({ success: false, message: "Customer account required" }));
+router.use(createCustomerRateLimiter("cart"));
 
 const validateAddItem = validateRequest({ body: {
     productId: { type: "string", required: true, nonEmpty: true, maxLength: 64 },

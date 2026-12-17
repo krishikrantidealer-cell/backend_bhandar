@@ -99,6 +99,20 @@ exports.getAdminReviews = async (req, res, next) => {
             filter.productId = new mongoose.Types.ObjectId(req.query.productId);
         }
         if (req.query.rating) filter.rating = Number(req.query.rating);
+        const searchTerm = typeof req.query.search === "string" ? req.query.search.trim() : "";
+        if (searchTerm) {
+            const escaped = searchTerm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const searchRegex = new RegExp(escaped, "i");
+            const matchingProducts = await Product.find({ title: searchRegex }).select("_id").lean();
+            const matchingProductIds = matchingProducts.map((item) => item._id);
+            filter.$or = [
+                { title: searchRegex },
+                { comment: searchRegex },
+                { firstName: searchRegex },
+                { lastName: searchRegex },
+                ...(matchingProductIds.length ? [{ productId: { $in: matchingProductIds } }] : [])
+            ];
+        }
         const [total, rows] = await Promise.all([
             Review.countDocuments(filter),
             Review.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit).lean()
@@ -346,6 +360,7 @@ exports.deleteReview = async (req, res, next) => {
             if (deleted) return res.status(200).json({ success: true, duplicate: true, message: "Review was already deleted" });
             return res.status(404).json({ success: false, message: "Review not found" });
         }
+        await cleanupReviewMediaBatch().catch(() => {});
         return res.status(200).json({ success: true, message: "Review deleted successfully" });
     } catch (error) {
         return next(error);

@@ -97,7 +97,7 @@ const ProductSchema = new mongoose.Schema(
                 midObjectName: { type: String, default: "", trim: true },
                 lowObjectName: { type: String, default: "", trim: true },
                 displayOrder: { type: Number, min: 0, default: 0, validate: Number.isSafeInteger },
-                altText: { type: String, default: "", trim: true }
+                altText: { type: String, default: "product image", trim: true }
             }
         ],
         isFeatured: { type: Boolean, default: false },

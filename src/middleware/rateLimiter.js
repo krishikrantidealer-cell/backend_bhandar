@@ -201,6 +201,11 @@ const adminAuthRateLimiter = (operation, maxAttempts = 10) => createAuthAttemptR
     return `admin-auth:${operation}:${subject}`;
 }, maxAttempts);
 
+// Limit attempts across accounts as well as the per-account limit.
+const adminAuthIpRateLimiter = operation => createAuthAttemptRateLimiter(
+    req => `admin-auth-ip:${operation}:${req.ip || "unknown"}`, 60
+);
+
 const adminWriteRateLimiter = async (req, res, next) => {
     try {
         const key = createHmac("sha256", getRedisKeyHmacSecret())
@@ -255,12 +260,57 @@ const checkoutQuoteRateLimiter = async (req, res, next) => {
     }
 };
 
+const fallbackContactHits = new Map();
+
+const contactEnquiryRateLimiter = async (req, res, next) => {
+    const maxRequests = positiveIntEnv("CONTACT_RATE_LIMIT_MAX", 5);
+    const windowSeconds = positiveIntEnv("CONTACT_RATE_LIMIT_WINDOW_SECONDS", 900);
+    const ip = String(req.ip || "unknown");
+    try {
+        const ipKey = createHmac("sha256", getRedisKeyHmacSecret())
+            .update(`contact:ip:${ip}`).digest("hex");
+        const redisClient = await getRedisClient();
+        const count = Number(await redisClient.eval(
+            "local c=redis.call('INCR',KEYS[1]); if c==1 then redis.call('EXPIRE',KEYS[1],tonumber(ARGV[1])) end; return c",
+            { keys: [`rate:contact:ip:${ipKey}`], arguments: [String(windowSeconds)] }
+        ));
+        if (count > maxRequests) {
+            res.set("Retry-After", String(windowSeconds));
+            return res.status(429).json({
+                success: false,
+                code: "CONTACT_RATE_LIMITED",
+                message: "Too many enquiries sent. Please wait a few minutes before trying again.",
+            });
+        }
+        return next();
+    } catch (error) {
+        const now = Date.now();
+        const entry = fallbackContactHits.get(ip);
+        if (!entry || entry.expiresAt <= now) {
+            fallbackContactHits.set(ip, { count: 1, expiresAt: now + windowSeconds * 1000 });
+            return next();
+        }
+        entry.count += 1;
+        if (entry.count > maxRequests) {
+            res.set("Retry-After", String(Math.max(1, Math.ceil((entry.expiresAt - now) / 1000))));
+            return res.status(429).json({
+                success: false,
+                code: "CONTACT_RATE_LIMITED",
+                message: "Too many enquiries sent. Please wait a few minutes before trying again.",
+            });
+        }
+        return next();
+    }
+};
+
 module.exports = {
     otpRateLimiter,
     otpVerifyRateLimiter,
     refreshRateLimiter,
     authAttemptRateLimiter,
     adminAuthRateLimiter,
+    adminAuthIpRateLimiter,
     adminWriteRateLimiter,
     checkoutQuoteRateLimiter,
+    contactEnquiryRateLimiter,
 };
