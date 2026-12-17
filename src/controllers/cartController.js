@@ -2,12 +2,10 @@ const Cart = require("../models/Cart");
 const { MAX_CART_LINES } = Cart;
 const catalogImageDelivery = require("../services/catalogImageDelivery");
 const Product = require("../models/Product");
-const Coupon = require("../models/Coupon");
 const mongoose = require("mongoose");
 const crypto = require("crypto");
 const { getActivePricingPolicy } = require("../services/pricingPolicyService");
 const {
-    calculateCouponDiscountPaise,
     resolveMinimumPartialPercentage,
     resolveOrderAllowedPaymentTypes,
 } = require("../services/checkoutCalculator");
@@ -74,7 +72,7 @@ async function matchingCartLines(cart, key) {
         && product.variants.some(variant => String(variant._id) === String(item.variantId) && variant.sku === key)));
 }
 
-// Calculate from current catalog/coupon records; calculated values are never
+// Calculate from current catalog records; calculated values are never
 // persisted in the Cart document.
 async function recalculateCart(cart, catalog = null) {
     let subtotalPaise = 0;
@@ -92,22 +90,10 @@ async function recalculateCart(cart, catalog = null) {
     }
     const policy = await getActivePricingPolicy();
     const subtotal = subtotalPaise / 100;
-    let discountPaise = 0;
-    let couponCode = "";
-    if (cart.couponCode) {
-        const coupon = await Coupon.findOne({ code: cart.couponCode.toUpperCase() });
-        const now = new Date();
-        if (coupon && coupon.status === "ACTIVE" && coupon.startDate <= now && (!coupon.endDate || coupon.endDate >= now) && subtotalPaise >= Math.round(Number(coupon.minimumPurchase || 0) * 100)) {
-            discountPaise = calculateCouponDiscountPaise(subtotalPaise, coupon);
-            couponCode = coupon.code;
-        }
-    }
-    const discountAmount = discountPaise / 100;
-    cart.couponCode = couponCode;
     const minimumPartialPaymentPercentage = variants.length
         ? resolveMinimumPartialPercentage(variants, policy) : null;
     const paymentOptions = variants.length ? resolveOrderAllowedPaymentTypes(variants, policy) : [];
-    return { subtotal, discountAmount, total: Math.max(0, (subtotalPaise - discountPaise) / 100), couponCode,
+    return { subtotal, discountAmount: 0, total: subtotal,
         paymentOptions, minimumPartialPaymentPercentage, checkoutAllowed: variants.length > 0 };
 }
 
@@ -130,7 +116,7 @@ async function buildCartData(cart) {
     try { summary = await recalculateCart(cart, byId); }
     catch (error) {
         if (error.statusCode !== 409) throw error;
-        summary = { subtotal: null, discountAmount: null, total: null, couponCode: raw.couponCode || "",
+        summary = { subtotal: null, discountAmount: null, total: null,
             paymentOptions: [], minimumPartialPaymentPercentage: null, checkoutAllowed: false,
             availabilityMessage: error.message };
     }
@@ -150,7 +136,6 @@ const getCart = async (req, res, next) => {
                 data: {
                     customerId,
                     items: [],
-                    couponCode: "",
                     subtotal: 0,
                     discountAmount: 0,
                     total: 0,
@@ -736,74 +721,6 @@ const removeFromCart = async (req, res, next) => {
     }
 };
 
-// POST /api/cart/apply-coupon
-const applyCoupon = async (req, res, next) => {
-    try {
-        const customerId = req.user.id;
-        const { couponCode } = req.body;
-
-        if (!couponCode) {
-            return res.status(400).json({ success: false, message: "couponCode is required" });
-        }
-
-        const coupon = await Coupon.findOne({ code: couponCode.toUpperCase().trim() });
-        if (!coupon) return res.status(404).json({ success: false, message: "Invalid coupon code" });
-        if (coupon.status !== "ACTIVE") return res.status(400).json({ success: false, message: "Coupon has expired or is inactive" });
-        const now = new Date();
-        if (coupon.startDate > now) return res.status(400).json({ success: false, message: "Coupon is not active yet" });
-        if (coupon.endDate && coupon.endDate < now) return res.status(400).json({ success: false, message: "Coupon has expired" });
-
-        for (let attempt = 0; attempt < 6; attempt += 1) {
-            const cart = await Cart.findOne({ customerId }).select("+processedMigrations");
-            if (!cart) return res.status(404).json({ success: false, message: "Cart not found" });
-
-            cart.couponCode = coupon.code;
-            await recalculateCart(cart);
-            if (!cart.couponCode) {
-                return res.status(400).json({
-                    success: false,
-                    message: `Minimum purchase of INR ${coupon.minimumPurchase} is required for this coupon.`
-                });
-            }
-
-            try {
-                await cart.save();
-                const populatedCart = await buildCartData(cart);
-                return res.json({ success: true, message: "Coupon applied successfully", data: populatedCart });
-            } catch (saveError) {
-                if (saveError.name === "VersionError") continue;
-                throw saveError;
-            }
-        }
-        return res.status(409).json({ success: false, code: "CART_WRITE_CONFLICT", message: "Cart changed while applying the coupon. Please retry." });
-    } catch (error) {
-        return next(error);
-    }
-};
-
-// DELETE /api/cart/coupon
-const removeCoupon = async (req, res, next) => {
-    try {
-        const customerId = req.user.id;
-        for (let attempt = 0; attempt < 6; attempt += 1) {
-            const cart = await Cart.findOne({ customerId }).select("+processedMigrations");
-            if (!cart) return res.status(404).json({ success: false, message: "Cart not found" });
-            cart.couponCode = "";
-            try {
-                await cart.save();
-                const populatedCart = await buildCartData(cart);
-                return res.json({ success: true, message: "Coupon removed successfully", data: populatedCart });
-            } catch (saveError) {
-                if (saveError.name === "VersionError") continue;
-                throw saveError;
-            }
-        }
-        return res.status(409).json({ success: false, code: "CART_WRITE_CONFLICT", message: "Cart changed while removing the coupon. Please retry." });
-    } catch (error) {
-        return next(error);
-    }
-};
-
 // DELETE /api/cart
 const clearCart = async (req, res, next) => {
     try {
@@ -814,7 +731,6 @@ const clearCart = async (req, res, next) => {
                 cart = new Cart({ customerId, items: [] });
             } else {
                 cart.items = [];
-                cart.couponCode = "";
             }
             try {
                 await cart.save();
@@ -839,7 +755,5 @@ module.exports = {
     migrateGuestCart,
     updateCartItem,
     removeFromCart,
-    applyCoupon,
-    removeCoupon,
     clearCart
 };

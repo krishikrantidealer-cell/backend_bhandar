@@ -5,7 +5,6 @@ const APPROVED_MONGO_COLLECTIONS = Object.freeze([
     "categories",
     "collections",
     "counters",
-    "coupons",
     "customers",
     "orders",
     "payments",

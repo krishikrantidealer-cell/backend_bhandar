@@ -2,7 +2,6 @@ const crypto = require("crypto");
 const mongoose = require("mongoose");
 const Product = require("../models/Product");
 const Category = require("../models/Category");
-const Coupon = require("../models/Coupon");
 const Customer = require("../models/Customer");
 const {
     pickPolicySnapshot,
@@ -135,19 +134,6 @@ function resolveOrderAllowedPaymentTypes(variants, policy = null) {
     });
 }
 
-function calculateCouponDiscountPaise(subtotalPaise, coupon) {
-    if (!coupon) return 0;
-    let discountPaise = 0;
-    if (coupon.valueType === "PERCENTAGE" && Number.isFinite(coupon.value) && coupon.value >= 0 && coupon.value <= 100) {
-        discountPaise = Math.round(subtotalPaise * coupon.value / 100);
-    } else if (coupon.valueType === "FIXED_AMOUNT") {
-        discountPaise = moneyPaise(coupon.value);
-    } else {
-        throw orderError("Invalid coupon configuration", 409);
-    }
-    return Math.min(subtotalPaise, Math.max(0, discountPaise));
-}
-
 function resolveCustomerCharge({
     mode,
     defaultChargePaise,
@@ -192,7 +178,7 @@ function resolveCustomerCharge({
 }
 
 // Catalog prices include GST. Provider costs and customer-facing charges are tracked separately.
-async function calculateOrderTotals(lineItemsInput, couponCodeInput, session = null, paymentType = null, requestedAdvancePercentage = null, options = {}) {
+async function calculateOrderTotals(lineItemsInput, session = null, paymentType = null, requestedAdvancePercentage = null, options = {}) {
     if (!Array.isArray(lineItemsInput) || !lineItemsInput.length || lineItemsInput.length > 100) throw orderError("Checkout requires between 1 and 100 lines");
     const policy = options.policy || await getActivePricingPolicy(session);
     const policySnapshot = pickPolicySnapshot(policy);
@@ -250,22 +236,7 @@ async function calculateOrderTotals(lineItemsInput, couponCodeInput, session = n
     const grossPaise = entries.reduce((sum, entry) => sum + entry.mrp * entry.quantity, 0);
     if (!Number.isSafeInteger(subtotalPaise) || !Number.isSafeInteger(grossPaise)) throw orderError("Checkout amount exceeds the safe range");
 
-    let discountPaise = 0;
-    let couponSnapshot = null;
-    let validCouponCode = "";
-    if (couponCodeInput) {
-        if (typeof couponCodeInput !== "string" || couponCodeInput.length > 64) throw orderError("Invalid coupon code");
-        const query = Coupon.findOne({ code: couponCodeInput.trim().toUpperCase() });
-        const coupon = session ? await query.session(session) : await query;
-        const now = new Date();
-        if (!coupon || coupon.status !== "ACTIVE" || coupon.startDate > now || (coupon.endDate && coupon.endDate < now)
-            || subtotalPaise < moneyPaise(coupon.minimumPurchase)) throw orderError("Coupon is unavailable or its minimum purchase is not met");
-        discountPaise = calculateCouponDiscountPaise(subtotalPaise, coupon);
-        validCouponCode = coupon.code;
-        couponSnapshot = { code: coupon.code, valueType: coupon.valueType, value: coupon.value, discountAmount: discountPaise / 100 };
-    }
-
-    const merchandiseTotalPaise = subtotalPaise - discountPaise;
+    const merchandiseTotalPaise = subtotalPaise;
     const productSavingsPaise = Math.max(0, grossPaise - subtotalPaise);
 
     const providerDeliveryCostPaise = Number.isSafeInteger(options.providerDeliveryCostPaise) && options.providerDeliveryCostPaise >= 0
@@ -350,8 +321,7 @@ async function calculateOrderTotals(lineItemsInput, couponCodeInput, session = n
             ? roundPartialAdvancePaise(Math.round(totalPaise * advancePercentage / 100), totalPaise, policySnapshot.partialAdvanceRoundingMode)
             : totalPaise;
 
-    const discounts = allocatePaise(discountPaise, weights);
-    const lineTotals = weights.map((value, index) => value - discounts[index]);
+    const lineTotals = weights;
     const itemDueTarget = Math.min(duePaise, merchandiseTotalPaise);
     const advances = allocatePaise(itemDueTarget, lineTotals);
 
@@ -434,20 +404,17 @@ async function calculateOrderTotals(lineItemsInput, couponCodeInput, session = n
 
     return {
         subtotal: subtotalPaise / 100,
-        discountAmount: discountPaise / 100,
+        discountAmount: 0,
         merchandiseTotal: merchandiseTotalPaise / 100,
         productSavingsTotal: productSavingsPaise / 100,
-        couponDiscountTotal: discountPaise / 100,
         deliveryCharges: deliveryChargesPaise / 100,
         codCharges: effectiveCodChargesPaise / 100,
         providerDeliveryCost: providerDeliveryCostPaise / 100,
         providerCodCost: effectiveProviderCodCostPaise / 100,
         total: totalPaise / 100,
         grossMerchandiseValue: grossPaise / 100,
-        discountTotal: (grossPaise - merchandiseTotalPaise) / 100,
+        discountTotal: (grossPaise - subtotalPaise) / 100,
         taxTotal: Math.round(verifiedItems.reduce((sum, item) => sum + item.taxAmount, 0) * 100) / 100,
-        validCouponCode,
-        couponSnapshot,
         paymentType,
         advancePercentage,
         amountDue: duePaise / 100,
@@ -481,7 +448,6 @@ function buildFinancialSummary(calculated, paymentType) {
         currency: "INR",
         grossMerchandiseValue: Number(calculated.grossMerchandiseValue ?? calculated.subtotal ?? 0),
         productSavingsTotal: Number(calculated.productSavingsTotal ?? 0),
-        couponDiscountTotal: Number(calculated.couponDiscountTotal ?? calculated.discountAmount ?? 0),
         discountTotal: Number(calculated.discountTotal ?? calculated.discountAmount ?? 0),
         taxTotal: Number(calculated.taxTotal || 0),
         deliveryCharges: Number(calculated.deliveryCharges || 0),
@@ -537,7 +503,6 @@ module.exports = {
     checkoutAddress,
     resolveMinimumPartialPercentage,
     resolveOrderAllowedPaymentTypes,
-    calculateCouponDiscountPaise,
     resolveCustomerCharge,
     calculateOrderTotals,
     buildFinancialSummary,

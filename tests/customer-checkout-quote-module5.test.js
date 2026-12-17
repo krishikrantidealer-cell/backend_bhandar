@@ -55,7 +55,6 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
     const Customer = require("../src/models/Customer");
     const Category = require("../src/models/Category");
     const Product = require("../src/models/Product");
-    const Coupon = require("../src/models/Coupon");
     const Cart = require("../src/models/Cart");
     const Order = require("../src/models/Order");
     const CheckoutQuote = require("../src/models/CheckoutQuote");
@@ -73,7 +72,6 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
         Customer.createIndexes(),
         Category.createIndexes(),
         Product.createIndexes(),
-        Coupon.createIndexes(),
         Cart.createIndexes(),
         Order.createIndexes(),
         CheckoutQuote.createIndexes(),
@@ -236,23 +234,12 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
     const variantA = product.variants[0];
     const variantLast = product.variants[1];
 
-    const coupon = await Coupon.create({
-        code: `SAVE50_${run.slice(0, 4).toUpperCase()}`,
-        valueType: "FIXED_AMOUNT",
-        value: 50,
-        minimumPurchase: 300,
-        status: "ACTIVE",
-        startDate: new Date(Date.now() - 60000),
-        endDate: new Date(Date.now() + 3600000),
-    });
-
     // 1. Default runtime without configured shipping provider -> 503 SHIPPING_QUOTE_UNCONFIGURED
     resetShippingQuoteProvider();
     const unconfigured = await http("POST", "/api/checkout/quote", {
         paymentType: "COD",
         items: [{ productId: String(product._id), variantId: String(variantA._id), quantity: 2 }],
         shippingAddress: validAddress,
-        couponCode: coupon.code,
     }, custA.token);
     assert.equal(unconfigured.res.status, 503, JSON.stringify(unconfigured.data));
     assert.equal(unconfigured.data.code, "SHIPPING_QUOTE_UNCONFIGURED");
@@ -292,7 +279,7 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
     assert.equal(malformed.res.status, 502);
     assert.equal(malformed.data.code, "SHIPPING_QUOTE_INVALID");
 
-    // 4. Authoritative quote via Cart without mutating stock, cart, or coupon counters
+    // 4. Authoritative quote via Cart without mutating stock or cart
     setShippingQuoteProvider(async (reqCtx) => ({
         provider: "MOCK_SHIPPING",
         carrier: "Mock Surface",
@@ -310,7 +297,6 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
             variantSku: variantA.sku,
             quantity: 2,
         }],
-        couponCode: coupon.code,
     });
 
     const quoteRes = await http("POST", "/api/checkout/quote", {
@@ -322,12 +308,12 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
     const quote = quoteRes.data.data;
     assert.ok(quote.quoteId.startsWith("QT-"));
     assert.equal(quote.pricing.subtotal, 800);
-    assert.equal(quote.pricing.discountAmount, 50);
+    assert.equal(quote.pricing.discountAmount, 0);
     assert.equal(quote.pricing.deliveryCharges, 0);
     assert.equal(quote.pricing.codCharges, 0);
-    assert.equal(quote.pricing.total, 750);
+    assert.equal(quote.pricing.total, 800);
     assert.equal(quote.pricing.amountDue, 0);
-    assert.equal(quote.pricing.codDue, 750);
+    assert.equal(quote.pricing.codDue, 800);
     assert.deepEqual(quote.allowedPaymentTypes, ["PREPAID", "PARTIAL", "COD"]);
     assert.equal(quote.packageSummary.totalWeightGrams, 1000);
     assert.equal(quote.packageSummary.hasCompleteMeasurements, false);
@@ -335,8 +321,6 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
     // Verify non-mutation
     const productAfterQuote = await Product.findById(product._id).lean();
     assert.equal(productAfterQuote.variants[0].stock, 10);
-    const couponAfterQuote = await Coupon.findById(coupon._id).lean();
-    assert.equal(couponAfterQuote.timesUsed, 0);
     const cartAfterQuote = await Cart.findOne({ customerId: custA.customerId }).lean();
     assert.equal(cartAfterQuote.items.length, 1);
 
@@ -346,7 +330,6 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
         quoteId: quote.quoteId,
         items: [{ productId: String(product._id), variantId: String(variantA._id), quantity: 2 }],
         shippingAddress: validAddress,
-        couponCode: coupon.code,
     }, custB.token, { "Idempotency-Key": randomUUID() });
     assert.equal(crossCustomer.res.status, 404);
     assert.equal(crossCustomer.data.code, "QUOTE_NOT_FOUND");
@@ -356,7 +339,6 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
         quoteId: quote.quoteId,
         items: [{ productId: String(product._id), variantId: String(variantA._id), quantity: 1 }],
         shippingAddress: validAddress,
-        couponCode: coupon.code,
     }, custA.token, { "Idempotency-Key": randomUUID() });
     assert.equal(itemMismatch.res.status, 409);
     assert.equal(itemMismatch.data.code, "QUOTE_MISMATCH");
@@ -399,8 +381,8 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
     assert.equal(orderRes.data.operation.replayed, false);
     assert.equal(orderRes.data.order.financialSummary.deliveryCharges, 0);
     assert.equal(orderRes.data.order.financialSummary.codCharges, 0);
-    assert.equal(orderRes.data.order.financialSummary.originalOrderTotal, 750);
-    assert.equal(orderRes.data.order.financialSummary.codDue, 750);
+    assert.equal(orderRes.data.order.financialSummary.originalOrderTotal, 800);
+    assert.equal(orderRes.data.order.financialSummary.codDue, 800);
     const createdOrderId = orderRes.data.order._id || orderRes.data.order.id || orderRes.data.order.orderNumber;
     const adminPlacedOrder = await http("GET", `/api/orders/${createdOrderId}`, undefined, adminToken);
     assert.equal(adminPlacedOrder.data.data.financialSummary.providerDeliveryCost, 60);
@@ -444,7 +426,6 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
         quoteId: quote.quoteId,
         items: [{ productId: String(product._id), variantId: String(variantA._id), quantity: 2 }],
         shippingAddress: validAddress,
-        couponCode: coupon.code,
     }, custA.token, { "Idempotency-Key": randomUUID() });
     assert.equal(reuseQuote.res.status, 409);
     assert.equal(reuseQuote.data.code, "QUOTE_ALREADY_USED");
@@ -526,17 +507,16 @@ test("Module 5: checkout quote, shipping boundary, COD quote redemption, concurr
     // 9. PREPAID & PARTIAL paise rounding and allocation with delivery charges
     const partialCalc = await calculateOrderTotals(
         [{ productId: String(product._id), variantId: String(variantA._id), quantity: 3 }],
-        coupon.code,
         null,
         "PARTIAL",
         33,
         { deliveryCharges: 45.5, codCharges: 25 }
     );
     assert.equal(partialCalc.subtotal, 1200);
-    assert.equal(partialCalc.discountAmount, 50);
+    assert.equal(partialCalc.discountAmount, 0);
     assert.equal(partialCalc.deliveryCharges, 45.5);
     assert.equal(partialCalc.codCharges, 0); // COD fee does not apply to PARTIAL
-    assert.equal(partialCalc.total, 1195.5);
+    assert.equal(partialCalc.total, 1245.5);
     const partialSummary = buildFinancialSummary(partialCalc, "PARTIAL");
     const partialPayment = buildPaymentSnapshot(partialCalc, "order_test_123");
     assert.equal(partialSummary.advanceAmountDue, partialPayment.advanceAmountDue);

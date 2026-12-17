@@ -39,3 +39,5 @@ scripts/*
 
 
 
+!scripts/migrate-part5-carts-wishlists.js
+!scripts/migrate-home-sections-to-collections.js

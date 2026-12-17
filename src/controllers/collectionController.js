@@ -73,7 +73,7 @@ const normalizeSubCollections = (value, existing = []) => {
 };
 
 const collectionPayload = (input, existing = null) => {
-    const allowed = ["name", "slug", "description", "priority", "isActive", "showInCollections", "bannerTitle", "bannerImage", "stripBanner", "headingType", "subCollections"];
+    const allowed = ["name", "slug", "description", "priority", "isActive", "showInCollections", "showOnHome", "homeOrder", "bannerTitle", "bannerImage", "stripBanner", "headingType", "subCollections"];
     if (existing) allowed.push("version");
     if (Object.keys(input).some(key => !allowed.includes(key))) throw httpError("Unsupported collection field");
     if (input.version !== undefined) {
@@ -82,6 +82,7 @@ const collectionPayload = (input, existing = null) => {
     }
     if (input.isActive !== undefined && typeof input.isActive !== "boolean") throw httpError("isActive must be boolean");
     if (input.showInCollections !== undefined && typeof input.showInCollections !== "boolean") throw httpError("showInCollections must be boolean");
+    if (input.showOnHome !== undefined && typeof input.showOnHome !== "boolean") throw httpError("showOnHome must be boolean");
     if (input.headingType !== undefined && !["strip_banner", "text", "both"].includes(input.headingType)) throw httpError("headingType is invalid");
     const name = String(input.name ?? existing?.name ?? "").trim();
     if (!name) throw httpError("Collection name is required");
@@ -93,6 +94,8 @@ const collectionPayload = (input, existing = null) => {
         priority: toNonNegativeInteger(input.priority, existing?.priority ?? 0),
         isActive: input.isActive === undefined ? (existing?.isActive ?? true) : Boolean(input.isActive),
         showInCollections: input.showInCollections === undefined ? (existing?.showInCollections ?? true) : input.showInCollections,
+        showOnHome: input.showOnHome ?? existing?.showOnHome ?? false,
+        homeOrder: toNonNegativeInteger(input.homeOrder, existing?.homeOrder ?? 0),
         bannerTitle: String(input.bannerTitle ?? existing?.bannerTitle ?? name).trim(),
         bannerImage: canonicalTaxonomyImage(String(input.bannerImage ?? existing?.bannerImage ?? "").trim()),
         stripBanner: canonicalTaxonomyImage(String(input.stripBanner ?? existing?.stripBanner ?? "").trim()),
@@ -155,7 +158,7 @@ const assignedCollectionFilter = (entity, { includeLegacyFallbacks = false } = {
 const parseAdminListQuery = query => {
     const page = Number(query.page || 1);
     const limit = Number(query.limit || 100);
-    const filter = { homepageKey: { $exists: false } };
+    const filter = {};
     if (query.status === "ACTIVE") filter.isActive = true;
     if (query.status === "INACTIVE") filter.isActive = false;
     if (query.search) {
@@ -235,7 +238,7 @@ const getAdminCollections = async (req, res, next) => {
 const getAdminCollectionById = async (req, res, next) => {
     res.set("Cache-Control", "no-store");
     try {
-        const collection = await Collection.findOne({ _id: req.params.id, homepageKey: { $exists: false } }).lean();
+        const collection = await Collection.findById(req.params.id).lean();
         if (!collection) return res.status(404).json({ success: false, message: "Collection not found" });
         const [row] = await attachAdminProductCounts([collection]);
         const withCounts = await withCollectionImages(row);
@@ -274,7 +277,7 @@ const getCollections = async (req, res, next) => {
             res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=120");
             return res.json(cached);
         }
-        const rows = await Collection.find({ isActive: true, showInCollections: { $ne: false }, homepageKey: { $exists: false } })
+        const rows = await Collection.find({ isActive: true, showInCollections: { $ne: false } })
             .sort({ priority: -1, name: 1, _id: 1 })
             .lean();
         const collections = await Promise.all(rows.map(async row => withCollectionImages(await attachProductCounts(activeCollection(row)))));
@@ -285,6 +288,15 @@ const getCollections = async (req, res, next) => {
     } catch (error) {
         return next(error);
     }
+};
+
+const getHomeCollections = async (_req, res, next) => {
+    try {
+        const rows = await Collection.find({ isActive: true, showOnHome: true })
+            .select("name slug description homeOrder showInCollections subCollections")
+            .sort({ homeOrder: 1, name: 1, _id: 1 }).limit(40).lean();
+        return res.json({ success: true, collections: rows, data: rows });
+    } catch (error) { return next(error); }
 };
 
 // GET /api/collections/:slug
@@ -333,7 +345,7 @@ const updateCollection = async (req, res, next) => {
     try {
         const identifier = String(req.params.id || "").trim();
         const collectionDoc = await withTaxonomyWrite(async session => {
-            const doc = await Collection.findOne({ ...collectionRootLookup(identifier), homepageKey: { $exists: false } }).session(session);
+            const doc = await Collection.findOne(collectionRootLookup(identifier)).session(session);
             if (!doc) throw httpError("Collection not found", 404);
             const previousMedia = doc.toObject();
             const payload = collectionPayload(req.body || {}, previousMedia);
@@ -361,7 +373,7 @@ const deleteCollection = async (req, res, next) => {
     try {
         const identifier = String(req.params.id || "").trim();
         await withTaxonomyWrite(async session => {
-            const collection = await Collection.findOne({ ...collectionRootLookup(identifier), homepageKey: { $exists: false } }).session(session);
+            const collection = await Collection.findOne(collectionRootLookup(identifier)).session(session);
             if (!collection) throw httpError("Collection not found", 404);
             const referenced = await Product.exists({ assignedCollections: {
                 $in: [collection._id, ...collection.subCollections.map(item => item._id)]
@@ -398,7 +410,6 @@ const setCollectionProducts = async (req, res, next) => {
         const result = await withTaxonomyWrite(async session => {
             const target = await Collection.findOne({
                 $or: [{ _id: targetId }, { "subCollections._id": targetId }],
-                homepageKey: { $exists: false }
             }).select("_id subCollections._id").session(session).lean();
             if (!target) throw httpError("Collection or subcollection not found", 404);
 
@@ -441,6 +452,7 @@ const setCollectionProducts = async (req, res, next) => {
 
 module.exports = {
     getCollections,
+    getHomeCollections,
     getCollectionBySlug,
     getAdminCollections,
     getAdminCollectionById,

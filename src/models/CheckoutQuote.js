@@ -29,7 +29,6 @@ const CheckoutQuoteSchema = new mongoose.Schema({
     itemsHash: { type: String, required: true, maxlength: 64 },
     shippingAddress: { type: QuoteAddressSchema, required: true },
     addressHash: { type: String, required: true, maxlength: 64 },
-    couponCode: { type: String, default: "", uppercase: true, trim: true, maxlength: 64 },
     paymentType: { type: String, enum: ["COD", "PREPAID", "PARTIAL"], required: true },
     advancePercentage: { type: Number, default: 0, min: 0, max: 100 },
     allowedPaymentTypes: { type: [{ type: String, enum: ["COD", "PREPAID", "PARTIAL"] }], default: [] },

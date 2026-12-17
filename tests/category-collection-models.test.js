@@ -49,7 +49,7 @@ test("Collection model exposes only the finalized top-level fields", () => {
     const expected = expectedPaths([
         "name", "slug", "description", "priority", "isActive", "showInCollections",
         "bannerTitle", "bannerImage", "stripBanner", "headingType", "subCollections",
-        "homepageKey", "homepageOrder", "homepageProductOrder"
+        "showOnHome", "homeOrder", "homeProductOrder"
     ]);
     assert.deepEqual(actual, expected);
     assert.equal(Collection.schema.options.versionKey, "version");

@@ -5,7 +5,7 @@ const { randomUUID, randomBytes } = require("node:crypto");
 const mongoose = require("mongoose");
 const bcrypt = require("bcryptjs");
 
-test("Module 3: Cart, Wishlist, Coupons, Migration, Idempotency Retention and Isolation", async (t) => {
+test("Module 3: Cart, Wishlist, Migration, Idempotency Retention and Isolation", async (t) => {
     const run = randomUUID().replaceAll("-", "");
     const { database, connectTestDatabase, releaseTestDatabase } = require("./test-database");
     const prefix = `${database}:${run}:`;
@@ -59,8 +59,7 @@ test("Module 3: Cart, Wishlist, Coupons, Migration, Idempotency Retention and Is
     const Product = require("../src/models/Product");
     const Cart = require("../src/models/Cart");
     const Wishlist = require("../src/models/Wishlist");
-    const Coupon = require("../src/models/Coupon");
-    await Promise.all([Customer.createIndexes(), Category.createIndexes(), Product.createIndexes(), Cart.createIndexes(), Wishlist.createIndexes(), Coupon.createIndexes()]);
+    await Promise.all([Customer.createIndexes(), Category.createIndexes(), Product.createIndexes(), Cart.createIndexes(), Wishlist.createIndexes()]);
 
     const server = app.listen(0, "127.0.0.1");
     await new Promise((resolve, reject) => {
@@ -155,7 +154,6 @@ test("Module 3: Cart, Wishlist, Coupons, Migration, Idempotency Retention and Is
     const emptyCartA = await http("GET", "/api/cart", undefined, custA.token);
     assert.equal(emptyCartA.status, 200);
     assert.equal(emptyCartA.headers.get("cache-control"), "private, no-store");
-    assert.equal((await http("POST", "/api/coupons", { code: "M3SAVE10", valueType: "PERCENTAGE", value: 10, minimumPurchase: 300, startDate: "2020-01-01" }, custA.token)).status, 403);
 
     // 2. Cart model MAX_CART_LINES = 100
     assert.equal(Cart.MAX_CART_LINES, 100);
@@ -219,38 +217,10 @@ test("Module 3: Cart, Wishlist, Coupons, Migration, Idempotency Retention and Is
     assert.equal(afterMig.body.data.items.find((i) => i.variantId === String(v1._id)).quantity, 3);
     assert.equal(afterMig.body.data.items.find((i) => i.variantId === String(vNeem._id)).quantity, 2);
 
-    // 6. Coupons: active, minimumPurchase, timesUsed untouched, expired/inactive rejected, and expired coupon cleared on GET /api/cart
-    assert.equal((await http("POST", "/api/coupons", { code: "M3ACTIVE", valueType: "PERCENTAGE", value: 10, minimumPurchase: 500, startDate: "2020-01-01" }, adminToken)).status, 201);
-    assert.equal((await http("POST", "/api/coupons", { code: "M3MINHIGH", valueType: "FIXED_AMOUNT", value: 100, minimumPurchase: 50000, startDate: "2020-01-01" }, adminToken)).status, 201);
-    assert.equal((await http("POST", "/api/coupons", { code: "M3EXPIRED", valueType: "FIXED_AMOUNT", value: 50, minimumPurchase: 0, startDate: "2020-01-01", endDate: "2021-01-01" }, adminToken)).status, 201);
-
-    assert.equal((await http("POST", "/api/cart/apply-coupon", { couponCode: "M3EXPIRED" }, custA.token)).status, 400);
-    assert.equal((await http("POST", "/api/cart/apply-coupon", { couponCode: "M3MINHIGH" }, custA.token)).status, 400);
-    const applied = await http("POST", "/api/cart/apply-coupon", { couponCode: "m3active" }, custA.token);
-    assert.equal(applied.status, 200);
-    assert.equal(applied.body.data.couponCode, "M3ACTIVE");
-    assert.equal(applied.body.data.subtotal, 1550);
-    assert.equal(applied.body.data.discountAmount, 155);
-    assert.equal(applied.body.data.total, 1395);
-    // Applying coupon to cart must NOT increment timesUsed
-    const couponDoc = await Coupon.findOne({ code: "M3ACTIVE" }).lean();
-    assert.equal(couponDoc.timesUsed, 0);
-
-    // Expire coupon -> GET /api/cart immediately clears discount & couponCode in response
-    await Coupon.updateOne({ code: "M3ACTIVE" }, { $set: { endDate: new Date("2021-01-01") } });
-    const afterExpiry = await http("GET", "/api/cart", undefined, custA.token);
-    assert.equal(afterExpiry.body.data.couponCode, "");
-    assert.equal(afterExpiry.body.data.discountAmount, 0);
-    assert.equal(afterExpiry.body.data.total, 1550);
-
-    // 7. Concurrent distinct operations (updateCartItem + removeCoupon) both succeed cleanly
-    const [updRes, remCpnRes] = await Promise.all([
-        http("PUT", `/api/cart/items/${v1._id}`, { quantity: 4 }, custA.token),
-        http("DELETE", "/api/cart/coupon", undefined, custA.token),
-    ]);
-    assert.equal(updRes.status, 200);
-    assert.equal(remCpnRes.status, 200);
-    assert.equal((await http("GET", "/api/cart", undefined, custA.token)).body.data.items.find((i) => i.variantId === String(v1._id)).quantity, 4);
+    const updated = await http("PUT", `/api/cart/items/${v1._id}`, { quantity: 4 }, custA.token);
+    assert.equal(updated.status, 200);
+    const afterUpdate = await http("GET", "/api/cart", undefined, custA.token);
+    assert.equal(afterUpdate.body.data.items.find((i) => i.variantId === String(v1._id)).quantity, 4);
 
     // 8. Live price change & soft-deleted product reflected on GET /api/cart
     await Product.updateOne({ _id: prod1._id, "variants._id": v1._id }, { $set: { "variants.$.displayRate": 300 } });

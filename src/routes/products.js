@@ -36,7 +36,7 @@ const validateProductListQuery = validateRequest({ query: {
     sort: { type: "string", enum: [
         "price_asc", "price-asc", "price_desc", "price-desc",
         "title_asc", "title-asc", "title_desc", "title-desc",
-        "a-z", "z-a", "oldest", "newest", "popularity", "featured"
+        "a-z", "z-a", "oldest", "newest", "popularity", "featured", "home"
     ] },
 } });
 const validateHandle = validateRequest({ params: { handle: { type: "string", required: true, nonEmpty: true, maxLength: 200 } } });

@@ -59,7 +59,6 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
     const Customer = require("../src/models/Customer");
     const Category = require("../src/models/Category");
     const Product = require("../src/models/Product");
-    const Coupon = require("../src/models/Coupon");
     const Cart = require("../src/models/Cart");
     const Order = require("../src/models/Order");
     const CheckoutQuote = require("../src/models/CheckoutQuote");
@@ -81,7 +80,6 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
         Customer.createIndexes(),
         Category.createIndexes(),
         Product.createIndexes(),
-        Coupon.createIndexes(),
         Cart.createIndexes(),
         Order.createIndexes(),
         CheckoutQuote.createIndexes(),
@@ -185,7 +183,7 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
     assert.equal(roundPartialAdvancePaise(Math.round(10400 * 10 / 100), 10400, "CEIL_RUPEE"), 1100);
     assert.equal(roundPartialAdvancePaise(Math.round(79900 * 10 / 100), 79900, "PAISE"), 7990);
 
-    // Setup Admin + Customer + Products + Coupons
+    // Setup Admin + Customer + Products
     const adminEmail = `admin-m72-${run}@krishibhandar.test`;
     const adminPassword = `AdminPass!${run.slice(0, 8)}`;
     await Customer.create({
@@ -319,46 +317,18 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
     assert.equal(pubV1600.discountPercentage, 47);
     assert.equal(pubV1600.savingsAmount, 760);
 
-    // 3. Coupons: ₹799 x 5% = ₹39.95 discount, ₹759.05 before charges, fixed cap, 0% & 100%
-    const coupon5Pct = await Coupon.create({
-        code: `FIVE_${run.slice(0, 4).toUpperCase()}`,
-        valueType: "PERCENTAGE",
-        value: 5,
-        minimumPurchase: 0,
-        status: "ACTIVE",
-        startDate: new Date(Date.now() - 60000),
-    });
-    const coupon100Pct = await Coupon.create({
-        code: `FREE100_${run.slice(0, 4).toUpperCase()}`,
-        valueType: "PERCENTAGE",
-        value: 100,
-        minimumPurchase: 0,
-        status: "ACTIVE",
-        startDate: new Date(Date.now() - 60000),
-    });
-    const couponFixedCap = await Coupon.create({
-        code: `CAP2K_${run.slice(0, 4).toUpperCase()}`,
-        valueType: "FIXED_AMOUNT",
-        value: 2000,
-        minimumPurchase: 0,
-        status: "ACTIVE",
-        startDate: new Date(Date.now() - 60000),
-    });
-
     await Cart.create({
         customerId: cust.customerId,
         items: [{ productId: prod._id, variantId: v799._id, variantSku: v799.sku, quantity: 1 }],
-        couponCode: coupon5Pct.code,
     });
     const cartRes = await http("GET", "/api/cart", undefined, cust.token);
     assert.equal(cartRes.res.status, 200);
     assert.equal(cartRes.data.data.subtotal, 799);
-    assert.equal(cartRes.data.data.discountAmount, 39.95);
-    assert.equal(cartRes.data.data.total, 759.05);
+    assert.equal(cartRes.data.data.discountAmount, 0);
+    assert.equal(cartRes.data.data.total, 799);
 
     const calc799Partial = await calculateOrderTotals(
         [{ productId: String(prod._id), variantId: String(v799._id), quantity: 1 }],
-        "",
         null,
         "PARTIAL",
         null
@@ -367,31 +337,12 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
     assert.equal(calc799Partial.amountDue, 80);
     assert.equal(calc799Partial.codDue, 719);
 
-    const calcFixedCap = await calculateOrderTotals(
-        [{ productId: String(prod._id), variantId: String(v799._id), quantity: 1 }],
-        couponFixedCap.code,
-        null,
-        "COD"
-    );
-    assert.equal(calcFixedCap.couponDiscountTotal, 799);
-    assert.equal(calcFixedCap.total, 0);
-
-    const calc100Pct = await calculateOrderTotals(
-        [{ productId: String(prod._id), variantId: String(v799._id), quantity: 1 }],
-        coupon100Pct.code,
-        null,
-        "COD"
-    );
-    assert.equal(calc100Pct.couponDiscountTotal, 799);
-    assert.equal(calc100Pct.total, 0);
-
     // Multi-line inclusive GST & paise allocation reconciliation
     const multiCalc = await calculateOrderTotals(
         [
             { productId: String(prod._id), variantId: String(v900._id), quantity: 2 },
             { productId: String(prod._id), variantId: String(v1600._id), quantity: 1 },
         ],
-        coupon5Pct.code,
         null,
         "PARTIAL",
         null
@@ -403,8 +354,7 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
     await assert.rejects(
         () => calculateOrderTotals(
             [{ productId: String(prod._id), variantId: String(v1600._id), quantity: 1 }],
-            "",
-            null,
+                null,
             "PARTIAL",
             15
         ),
@@ -612,7 +562,6 @@ test("Module 7.2: Shopify financial calculations, Admin pricing policy, mixed-ca
     const rzp799Init = await http("POST", "/api/orders/razorpay", {
         paymentType: "PARTIAL",
         items: [{ productId: String(prod._id), variantId: String(v799._id), quantity: 1 }],
-        couponCode: "",
         shippingAddress: validAddress,
     }, cust.token, { "Idempotency-Key": randomUUID() });
     assert.equal(rzp799Init.res.status, 200);

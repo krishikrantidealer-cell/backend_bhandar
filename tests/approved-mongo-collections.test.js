@@ -7,8 +7,8 @@ const {
     assertApprovedDatabaseCollections,
 } = require("../src/config/approvedMongoCollections");
 
-test("approved collection inventory contains the 14 owner-approved names", () => {
-    assert.equal(APPROVED_MONGO_COLLECTIONS.length, 14);
+test("approved collection inventory contains the 13 owner-approved names", () => {
+    assert.equal(APPROVED_MONGO_COLLECTIONS.length, 13);
     assertApprovedDatabaseCollections([...APPROVED_MONGO_COLLECTIONS]);
 });
 
@@ -23,7 +23,7 @@ test("startup guard rejects a model mapped to an unapproved collection", () => {
 test("every registered application model maps to an approved collection", () => {
     for (const name of [
         "AdminMediaCleanup", "Banner", "Blog", "Cart", "Category", "CheckoutQuote", "Collection",
-        "Counter", "Coupon", "Customer", "CustomerStatusAudit", "InventoryAdjustment", "ManualRefundLedger",
+        "Counter", "Customer", "CustomerStatusAudit", "InventoryAdjustment", "ManualRefundLedger",
         "OfflineCase", "Order", "PaymentAttempt", "PaymentWebhookEvent", "PricingPolicy", "PricingPolicyAudit",
         "Product", "Review", "ReviewMediaAsset", "ShipmentOperation", "ShipmentWebhookEvent", "StorefrontRevision", "Wishlist",
     ]) require(`../src/models/${name}`);

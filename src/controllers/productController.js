@@ -210,19 +210,6 @@ async function validateReferences(product, session) {
 async function saveProductWithReferences(product) {
     return withTaxonomyWrite(async session => {
         await validateReferences(product, session);
-        if (product.isModified("assignedCollections")) {
-            const previous = product.isNew ? null : await Product.findById(product._id)
-                .select("assignedCollections").session(session).lean();
-            const before = new Set((previous?.assignedCollections ?? []).map(String));
-            const after = new Set(product.assignedCollections.map(String));
-            const changed = [...before].filter(id => !after.has(id))
-                .concat([...after].filter(id => !before.has(id)));
-            if (changed.length && await Collection.exists({
-                _id: { $in: changed }, homepageKey: { $type: "string" },
-            }).session(session)) {
-                throw fail("Change homepage section membership from Homepage Sections.", 409);
-            }
-        }
         return product.save({ session });
     });
 }
@@ -293,6 +280,16 @@ async function getAllProducts(req, res, next) {
                 }
             }
         };
+        if (sortKey === "home" && mongoose.isValidObjectId(req.query.collectionId)) {
+            const collection = await Collection.findById(req.query.collectionId).select("homeProductOrder").lean();
+            const ids = (collection?.homeProductOrder || []).map(String);
+            if (ids.length) {
+                setFields._homeRank = { $let: {
+                    vars: { rank: { $indexOfArray: [{ $literal: ids }, { $toString: "$_id" }] } },
+                    in: { $cond: [{ $gte: ["$$rank", 0] }, "$$rank", ids.length] }
+                } };
+            }
+        }
         if (sortKey === "featured") {
             let ids = [];
             try { ids = (await readFeaturedLayout(await getRedisClient())).ids; }
@@ -315,7 +312,7 @@ async function getAllProducts(req, res, next) {
                 ]
             };
         }
-        const orderedSort = setFields._featuredRank
+        const orderedSort = setFields._homeRank ? { _homeRank: 1, createdAt: -1, _id: -1 } : setFields._featuredRank
             ? { isFeatured: -1, _featuredRank: 1, createdAt: -1, _id: -1 } : sort;
         const sortPipeline = isTechnicalSearch && req.query.search?.trim()
             ? { _techPriority: -1, ...orderedSort }
@@ -334,7 +331,7 @@ async function getAllProducts(req, res, next) {
                 { $sort: sortPipeline },
                 { $skip: (page - 1) * limit },
                 { $limit: limit },
-                { $unset: compact ? ["description", "_cataloguePrice", "_techPriority", "_featuredRank"] : ["_cataloguePrice", "_techPriority", "_featuredRank"] }
+                { $unset: compact ? ["description", "_cataloguePrice", "_techPriority", "_featuredRank", "_homeRank"] : ["_cataloguePrice", "_techPriority", "_featuredRank", "_homeRank"] }
             ]),
             Product.countDocuments(filter)
         ]);

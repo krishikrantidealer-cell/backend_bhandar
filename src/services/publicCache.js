@@ -2,7 +2,7 @@ const { createHash, randomUUID } = require("node:crypto");
 const { getRedisClient, isRedisReady } = require("../config/redis");
 const logger = require("../config/logger");
 
-const REGIONS = ["products", "taxonomy", "banners", "reviews", "blogs", "coupons", "storefront"];
+const REGIONS = ["products", "taxonomy", "banners", "reviews", "blogs", "storefront"];
 const revisionKey = region => `public:v1:revision:${region}`;
 const cacheQueryFields = new Set([
     "featured", "page", "limit", "category", "categoryId", "collection", "collectionId",

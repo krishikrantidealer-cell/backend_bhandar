@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { randomUUID, createHmac } = require("node:crypto");
 
 module.exports = async function verifyPayments({ http, check, token, customerId, addr, makeProduct, models }) {
-    const { Product, Customer, Coupon, Cart, Order } = models;
+    const { Product, Customer, Cart, Order } = models;
     const { releaseRazorpayReservation, reconcilePendingRazorpayRefunds } = require("../src/controllers/orderController");
     const originalFetch = global.fetch, previousKey = process.env.RAZORPAY_KEY_ID;
     process.env.RAZORPAY_KEY_ID = "rzp_test_settlement_only";
@@ -46,12 +46,11 @@ module.exports = async function verifyPayments({ http, check, token, customerId,
             packSize: 1, packSizeUnit: "kg", productWeight: 1, dimensions: { length: 10, width: 10, height: 10 }, displayRate: 200,
             printedMrp: 250, pricePerBaseUnit: 200, gstPercentage: 5, stock: 100, minimumPartialPaymentPercentage: 20 }] }));
         const line = { productId: String(product._id), variantId: String(product.variants[0]._id), quantity: 1 };
-        await Coupon.create({ code: "SETTLE10", valueType: "PERCENTAGE", value: 10, minimumPurchase: 0, status: "ACTIVE", startDate: new Date(0) });
-        const counts = async () => ({ customer: (await Customer.findByAnyId(customerId)).totalOrders, coupon: (await Coupon.findOne({ code: "SETTLE10" })).timesUsed });
+        const counts = async () => ({ customer: (await Customer.findByAnyId(customerId)).totalOrders });
         const stock = async () => (await Product.findById(product._id)).variants[0].stock;
         const load = id => Order.findById(id);
-        const init = async (type = "PREPAID", coupon = "") => {
-            const response = await http("POST", "/api/orders/razorpay", { paymentType: type, shippingAddress: addr, items: [line], couponCode: coupon,
+        const init = async (type = "PREPAID") => {
+            const response = await http("POST", "/api/orders/razorpay", { paymentType: type, shippingAddress: addr, items: [line],
                 ...(type === "PARTIAL" ? { advancePercentage: 20 } : {}) }, token, { "Idempotency-Key": randomUUID() });
             check(response.status, 200);
             const order = await Order.findOne({ "payment.providerOrderId": response.body.razorpayOrderId });
@@ -69,7 +68,7 @@ module.exports = async function verifyPayments({ http, check, token, customerId,
         await http("DELETE", "/api/cart", undefined, token);
         await http("POST", "/api/cart/items", { ...line, quantity: 3 }, token);
         const initial = await counts();
-        const first = await init("PARTIAL", "SETTLE10");
+        const first = await init("PARTIAL");
         for (const mutation of [p => ({ ...p, order_id: "order_wrong" }), p => ({ ...p, id: "pay_wrong" }), p => ({ ...p, amount: p.amount + 1 }), p => ({ ...p, currency: "USD" }), p => ({ ...p, captured: false })]) {
             mutatePayment = mutation;
             check((await callback(first.payment)).status, 409);
@@ -93,31 +92,31 @@ module.exports = async function verifyPayments({ http, check, token, customerId,
         let saved = await load(first.order._id);
         check(saved.inventoryReservationStatus, "confirmed"); check(saved.overallStatus, "CONFIRMED");
         check(saved.items.every(item => item.itemStatus === "CONFIRMED"), true);
-        check(saved.payment.status, "captured"); check(saved.payment.amountPaid, 36); check(saved.payment.remainingAmount, 144);
+        check(saved.payment.status, "captured"); check(saved.payment.amountPaid, 40); check(saved.payment.remainingAmount, 160);
         check(saved.payment.transactions.filter(tx => tx.type === "ADVANCE_CAPTURE").length, 1);
         check(saved.statusHistory.filter(entry => entry.note === "Verified payment captured").length, 1);
-        check(await counts(), { customer: initial.customer + 1, coupon: initial.coupon + 1 });
+        check(await counts(), { customer: initial.customer + 1 });
         check((await Cart.findOne({ customerId })).items[0].quantity, 2);
         check(await stock(), 99);
         check((await webhook("payment.failed", first.payment)).status, 200);
         check((await webhook("payment.authorized", first.payment)).status, 200);
         check((await webhook("order.paid", first.payment, { path: "/api/orders/webhook" })).status, 200);
-        check(await counts(), { customer: initial.customer + 1, coupon: initial.coupon + 1 });
+        check(await counts(), { customer: initial.customer + 1 });
         check((await load(first.order._id)).payment.status, "captured");
 
-        // A local failure rolls capture, customer, coupon and cart changes back together.
-        const rollback = await init("PREPAID", "SETTLE10"), beforeRollback = await counts();
-        const update = Coupon.updateOne;
+        // A local failure rolls capture, customer and cart changes back together.
+        const rollback = await init("PREPAID"), beforeRollback = await counts();
+        const update = Customer.updateOne;
         try {
-            Coupon.updateOne = () => { throw new Error("Injected coupon settlement failure"); };
+            Customer.updateOne = () => { throw new Error("Injected customer settlement failure"); };
             check((await callback(rollback.payment)).status, 500);
-        } finally { Coupon.updateOne = update; }
+        } finally { Customer.updateOne = update; }
         check((await load(rollback.order._id)).inventoryReservationStatus, "reserved");
         check((await load(rollback.order._id)).payment.transactions.length, 0);
         check(await counts(), beforeRollback);
         check((await Cart.findOne({ customerId })).items[0].quantity, 2);
         check((await callback(rollback.payment)).status, 201);
-        check(await counts(), { customer: beforeRollback.customer + 1, coupon: beforeRollback.coupon + 1 });
+        check(await counts(), { customer: beforeRollback.customer + 1 });
 
         // A failed attempt is retryable within the original reservation.
         const failed = await init(); failed.payment.status = "failed"; failed.payment.captured = false;

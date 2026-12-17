@@ -46,9 +46,9 @@ const CollectionSchema = new mongoose.Schema(
         bannerImage: { type: String, default: "", trim: true, maxlength: 2048 },
         stripBanner: { type: String, default: "", trim: true, maxlength: 2048 },
         headingType: { type: String, enum: ["strip_banner", "text", "both"], default: "both" },
-        homepageKey: { type: String, trim: true, maxlength: 120 },
-        homepageOrder: { type: Number, min: -1, validate: Number.isInteger },
-        homepageProductOrder: { type: [mongoose.Schema.Types.ObjectId], default: undefined },
+        showOnHome: { type: Boolean, default: false },
+        homeOrder: { type: Number, min: 0, default: 0, validate: Number.isInteger },
+        homeProductOrder: { type: [mongoose.Schema.Types.ObjectId], default: undefined },
         subCollections: { type: [SubCollectionSchema], default: [] }
     },
     {

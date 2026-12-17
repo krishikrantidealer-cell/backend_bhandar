@@ -2,7 +2,6 @@ const mongoose = require('mongoose');
 const Product = require('../models/Product');
 const Category = require('../models/Category');
 const Order = require('../models/Order');
-const Coupon = require('../models/Coupon');
 const Customer = require('../models/Customer');
 const Banner = require('../models/Banner');
 const Blog = require('../models/Blog');
@@ -95,16 +94,13 @@ async function buildDashboard(query, now = new Date()) {
     const attentionFilter = { $and: [reasonFilter, orderSearch, statusFilter] };
     const skip = (options.page - 1) * DASHBOARD_LIST_LIMIT;
     const projection = 'orderNumber overallStatus customerSnapshot.firstName customerSnapshot.lastName customerSnapshot.phoneNumber items.itemStatus financialSummary.currentOrderTotal payment.status payment.paymentType fulfillments.status trackingState.canonicalStatus createdAt updatedAt';
-    const [totalProducts, inactiveProducts, activeCategories, totalCustomers, blockedCustomers, newCustomers, activeCoupons, scheduledCoupons, expiredCoupons, analyticsRows, allTimeRows, stockRows, recentOrders, attentionOrders, recentCount, attentionCount, attentionTotal, pendingCount, activeBanners, publishedBlogs, draftBlogs, pendingReviews, hasPublishedStorefront, hasDraftStorefront] = await Promise.all([
+    const [totalProducts, inactiveProducts, activeCategories, totalCustomers, blockedCustomers, newCustomers, analyticsRows, allTimeRows, stockRows, recentOrders, attentionOrders, recentCount, attentionCount, attentionTotal, pendingCount, activeBanners, publishedBlogs, draftBlogs, pendingReviews, hasPublishedStorefront, hasDraftStorefront] = await Promise.all([
         Product.countDocuments(activeProducts),
         Product.countDocuments({ status: { $in: ['INACTIVE', 'DRAFT'] }, isDeleted: false }),
         Category.countDocuments({ isActive: true }),
         Customer.countDocuments({ role: 'CUSTOMER' }),
         Customer.countDocuments({ role: 'CUSTOMER', accountStatus: { $in: ['BLOCKED', 'SUSPENDED'] } }),
         Customer.countDocuments({ role: 'CUSTOMER', ...dateFilter }),
-        Coupon.countDocuments({ status: 'ACTIVE', startDate: { $lte: now }, $or: [{ endDate: null }, { endDate: { $gte: now } }] }),
-        Coupon.countDocuments({ status: 'ACTIVE', startDate: { $gt: now } }),
-        Coupon.countDocuments({ $or: [{ status: 'EXPIRED' }, { status: 'ACTIVE', endDate: { $lt: now } }] }),
         Order.aggregate([{ $match: dateFilter }, { $facet: {
             summary: [{ $group: { _id: null, totalOrders: { $sum: 1 },
                 totalNetOnlineRevenue: { $sum: onlineRetainedExpr }, onlineCaptured: { $sum: onlineCapturedExpr }, onlineRefunded: { $sum: onlineRefundedExpr },
@@ -192,7 +188,7 @@ async function buildDashboard(query, now = new Date()) {
     }));
     return {
         period: { key: options.period, from: options.from, to: options.to, timezone: 'Asia/Kolkata' },
-        summary: { totalProducts, inactiveProducts, activeCategories, totalCustomers, blockedCustomers, newCustomers, activeCoupons, scheduledCoupons, expiredCoupons, totalOrders: Number(financial.totalOrders || 0), totalNetOnlineRevenue: money(financial.totalNetOnlineRevenue),
+        summary: { totalProducts, inactiveProducts, activeCategories, totalCustomers, blockedCustomers, newCustomers, totalOrders: Number(financial.totalOrders || 0), totalNetOnlineRevenue: money(financial.totalNetOnlineRevenue),
             averageNetOnlineRevenuePerPaidOrder: financial.revenueOrders ? money(financial.totalNetOnlineRevenue / financial.revenueOrders) : 0,
             lowStockVariantCount: Number(stock.total?.[0]?.count || 0), outOfStockVariantCount: Number(stock.outOfStock?.[0]?.count || 0),
             attentionOrderCount: attentionTotal, pendingFulfillmentCount: pendingCount,

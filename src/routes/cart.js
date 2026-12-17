@@ -10,8 +10,6 @@ const {
     migrateGuestCart,
     updateCartItem,
     removeFromCart,
-    applyCoupon,
-    removeCoupon,
     clearCart
 } = require("../controllers/cartController");
 
@@ -29,9 +27,6 @@ const validateAddItem = validateRequest({ body: {
 } });
 const validateQuantity = validateRequest({ body: {
     quantity: { type: "integer", required: true, min: 0, max: 1000 },
-} });
-const validateCoupon = validateRequest({ body: {
-    couponCode: { type: "string", required: true, nonEmpty: true, maxLength: 64 },
 } });
 const validateMigration = validateRequest({ body: {
     items: { type: "array", required: true, minItems: 1, maxItems: 100 },
@@ -61,12 +56,6 @@ router.put("/items/:variantIdOrSku", validateVariantKey, validateQuantity, updat
 
 // DELETE /api/cart/items/:variantIdOrSku — remove item from cart
 router.delete("/items/:variantIdOrSku", validateVariantKey, removeFromCart);
-
-// POST /api/cart/apply-coupon  — apply coupon code to cart
-router.post("/apply-coupon", validateCoupon, applyCoupon);
-
-// DELETE /api/cart/coupon     — remove coupon code from cart
-router.delete("/coupon", removeCoupon);
 
 // DELETE /api/cart            — clear entire cart
 router.delete("/", clearCart);

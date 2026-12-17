@@ -2,7 +2,6 @@ const Order = require("../models/Order");
 const catalogImageDelivery = require("../services/catalogImageDelivery");
 const Product = require("../models/Product");
 const Category = require("../models/Category");
-const Coupon = require("../models/Coupon");
 const Cart = require("../models/Cart");
 const Customer = require("../models/Customer");
 const CheckoutQuote = require("../models/CheckoutQuote");
@@ -276,16 +275,11 @@ async function settleRazorpayPayment(orderId, payment, eventId) {
                 const quantities = new Map(order.items.map(item => [String(item.productId) + ":" + String(item.variantId), item.quantity]));
                 for (const item of cart.items) item.quantity = Math.max(0, item.quantity - (quantities.get(String(item.productId) + ":" + String(item.variantId)) || 0));
                 cart.items = cart.items.filter(item => item.quantity > 0);
-                if (!cart.items.length) cart.couponCode = "";
                 await cart.save({ session });
             }
             const customer = await Customer.updateOne({ _id: { $in: Customer.idValues(order.customerId) }, role: "CUSTOMER", accountStatus: "ACTIVE" },
                 { $inc: { totalOrders: 1, version: 1 } }, { session });
             if (customer.matchedCount !== 1) throw orderError("Paid checkout customer was not found", 409);
-            if (order.coupon?.code) {
-                const coupon = await Coupon.updateOne({ code: order.coupon.code }, { $inc: { timesUsed: 1, version: 1 } }, { session });
-                if (coupon.matchedCount !== 1) throw orderError("Paid checkout coupon was not found", 409);
-            }
         }
         await order.save({ session });
         return { order, late };
@@ -753,16 +747,13 @@ const createRazorpayOrder = async (req, res, next) => {
                     const billingAddress = input.billingAddress ? await checkoutAddress(input.billingAddress, owner) : { ...shippingAddress };
                     const cart = input.checkoutMode === "BUY_NOW" ? null : await Cart.findOne({ customerId }).session(session);
                     if (input.items === undefined && cartIntent === undefined) cartIntent = {
-                        items: (cart?.items || []).map(item => ({ productId: String(item.productId), variantId: String(item.variantId), quantity: item.quantity })),
-                        couponCode: cart?.couponCode || "" };
+                        items: (cart?.items || []).map(item => ({ productId: String(item.productId), variantId: String(item.variantId), quantity: item.quantity })) };
                     const lines = input.items ?? cartIntent?.items;
-                    const couponCode = input.couponCode ?? cartIntent?.couponCode ?? cart?.couponCode ?? "";
                     const { deliveryChargesPaise, codChargesPaise, providerDeliveryCostPaise, providerCodCostPaise, quote } = await resolveAndConsumeQuote({
                         quoteId: input.quoteId,
                         customerId,
                         lines,
                         shippingAddress,
-                        couponCode,
                         paymentType,
                         advancePercentage: percentage,
                         checkoutMode: input.checkoutMode,
@@ -770,7 +761,6 @@ const createRazorpayOrder = async (req, res, next) => {
                     });
                     const calculated = await calculateOrderTotals(
                         lines,
-                        couponCode,
                         session,
                         paymentType,
                         quote ? quote.advancePercentage : percentage,
@@ -793,7 +783,7 @@ const createRazorpayOrder = async (req, res, next) => {
                     const payment = buildPaymentSnapshot(calculated);
                     payment.provider = "RAZORPAY";
                     const order = new Order({ orderNumber, customerId, idempotencyKey, checkoutMode: input.checkoutMode, customerSnapshot: customerSnapshotFrom(owner),
-                        shippingAddress, billingAddress, items, packageSummary: calculated.packageSummary, coupon: calculated.couponSnapshot,
+                        shippingAddress, billingAddress, items, packageSummary: calculated.packageSummary,
                         financialSummary: buildFinancialSummary(quote?.shipping?.provider === "UNQUOTED"
                             ? { ...calculated, providerDeliveryCost: null, providerCodCost: null } : calculated, paymentType),
                         pricingPolicySnapshot: calculated.policySnapshot,
@@ -866,7 +856,7 @@ async function finalizeRazorpayOrder(req, res, orderData) {
     return res.status(201).json({ success: true, data: visible, order: visible, orderNumber: order.orderNumber });
 }
 
-async function resolveAndConsumeQuote({ quoteId, customerId, lines, shippingAddress, couponCode, paymentType, advancePercentage, checkoutMode = "CART", session }) {
+async function resolveAndConsumeQuote({ quoteId, customerId, lines, shippingAddress, paymentType, advancePercentage, checkoutMode = "CART", session }) {
     if (!quoteId) return { deliveryChargesPaise: 0, codChargesPaise: 0, quote: null };
     const quote = await CheckoutQuote.findOne({ quoteId }).session(session);
     if (!quote || quote.customerId !== customerId) {
@@ -893,9 +883,6 @@ async function resolveAndConsumeQuote({ quoteId, customerId, lines, shippingAddr
     }
     if (quote.addressHash !== hashAddress(shippingAddress)) {
         throw orderError("Delivery address does not match the quote", 409, "QUOTE_MISMATCH");
-    }
-    if (String(quote.couponCode || "") !== String(couponCode || "").trim().toUpperCase()) {
-        throw orderError("Coupon code does not match the quote", 409, "QUOTE_MISMATCH");
     }
     const consumed = await CheckoutQuote.updateOne(
         { _id: quote._id, customerId, usedAt: null, expiresAt: { $gt: now } },
@@ -929,7 +916,7 @@ function assertQuoteLiveParity(quote, calculated) {
         || (quote.providerCosts?.codCharges !== undefined
             && moneyPaise(calculated.providerCodCost) !== moneyPaise(quote.providerCosts.codCharges))
     ) {
-        throw orderError("Catalog pricing, customer charges, or coupon changed since this quote was created. Please refresh your quote.", 409, "QUOTE_STALE");
+        throw orderError("Catalog pricing or customer charges changed since this quote was created. Please refresh your quote.", 409, "QUOTE_STALE");
     }
     if (
         quote.policySnapshot?.policyVersion !== undefined
@@ -957,18 +944,15 @@ function checkoutRequest(req) {
         if (body.items !== undefined && !Array.isArray(body.items)) throw orderError("Provide one valid checkout item array");
         const checkoutMode = String(body.checkoutMode || "CART").trim().toUpperCase();
         if (!["CART", "BUY_NOW"].includes(checkoutMode)) throw orderError("Invalid checkout mode");
-        if (body.couponCode !== undefined && typeof body.couponCode !== "string") throw orderError("Provide one valid coupon code");
         if (body.note !== undefined && (typeof body.note !== "string" || body.note.length > 500)) throw orderError("Order note must be a string of at most 500 characters");
         if (body.quoteId !== undefined && body.quoteId !== null && (typeof body.quoteId !== "string" || !body.quoteId.trim() || body.quoteId.trim().length > 64)) {
             throw orderError("Invalid quoteId");
         }
-        const rawCoupon = body.couponCode;
-        if (rawCoupon !== undefined && (typeof rawCoupon !== "string" || rawCoupon.length > 64)) throw orderError("Invalid coupon code");
         const input = { shippingAddress: body.shippingAddress, billingAddress: body.billingAddress,
             items: body.items,
             checkoutMode,
             quoteId: body.quoteId ? body.quoteId.trim() : null,
-            couponCode: rawCoupon === undefined ? undefined : rawCoupon.trim().toUpperCase(), note: (body.note || "").trim() };
+            note: (body.note || "").trim() };
         if (input.items !== undefined) normalizedCheckoutLines(input.items);
         if (checkoutMode === "BUY_NOW" && (!Array.isArray(input.items) || normalizedCheckoutLines(input.items).length !== 1)) {
             throw orderError("Buy Now checkout must contain exactly one product pack");
@@ -994,7 +978,6 @@ async function assertCheckoutReplay(order, input, paymentType = "COD", advancePe
         const storedItems = (order.items || []).map(item => ({ productId: item.productId, variantId: item.variantId, quantity: item.quantity }));
         if (JSON.stringify(normalizedCheckoutLines(input.items)) !== JSON.stringify(normalizedCheckoutLines(storedItems))) conflict();
     }
-    if (input.couponCode !== undefined && input.couponCode !== (order.coupon?.code || "")) conflict();
     const originalNote = originalCheckoutNote(order);
     if (originalNote !== undefined && input.note !== originalNote) conflict();
 }
@@ -1025,17 +1008,14 @@ const createOrder = async (req, res, next) => {
                     // A transaction retry must not expand the purchase to
                     // include items added after this checkout started.
                     if (input.items === undefined && cartIntent === undefined) {
-                        cartIntent = { items: (cart?.items || []).map(item => ({ productId: String(item.productId), variantId: String(item.variantId), quantity: item.quantity })),
-                            couponCode: cart?.couponCode || "" };
+                        cartIntent = { items: (cart?.items || []).map(item => ({ productId: String(item.productId), variantId: String(item.variantId), quantity: item.quantity })) };
                     }
                     const lines = input.items ?? cartIntent?.items;
-                    const couponCode = input.couponCode ?? cartIntent?.couponCode ?? cart?.couponCode ?? "";
                     const { deliveryChargesPaise, codChargesPaise, providerDeliveryCostPaise, providerCodCostPaise, quote } = await resolveAndConsumeQuote({
                         quoteId: input.quoteId,
                         customerId,
                         lines,
                         shippingAddress,
-                        couponCode,
                         paymentType: "COD",
                         advancePercentage: 0,
                         checkoutMode: input.checkoutMode,
@@ -1043,7 +1023,6 @@ const createOrder = async (req, res, next) => {
                     });
                     const calculated = await calculateOrderTotals(
                         lines,
-                        couponCode,
                         session,
                         "COD",
                         0,
@@ -1064,7 +1043,6 @@ const createOrder = async (req, res, next) => {
                         itemOrderId: `${orderNumber}-${String(index + 1).padStart(3, "0")}`, itemStatus: "CONFIRMED" }));
                     const created = new Order({ orderNumber, customerId, idempotencyKey, checkoutMode: input.checkoutMode,
                         customerSnapshot: customerSnapshotFrom(customer), shippingAddress, billingAddress, items, packageSummary: calculated.packageSummary,
-                        coupon: calculated.couponSnapshot,
                         financialSummary: buildFinancialSummary(quote?.shipping?.provider === "UNQUOTED"
                             ? { ...calculated, providerDeliveryCost: null, providerCodCost: null } : calculated, "COD"),
                         pricingPolicySnapshot: calculated.policySnapshot,
@@ -1076,12 +1054,10 @@ const createOrder = async (req, res, next) => {
                         const quantities = new Map(items.map(item => [`${item.productId}:${item.variantId}`, item.quantity]));
                         for (const item of cart.items) item.quantity = Math.max(0, item.quantity - (quantities.get(`${item.productId}:${item.variantId}`) || 0));
                         cart.items = cart.items.filter(item => item.quantity > 0);
-                        if (!cart.items.length) cart.couponCode = "";
                         await cart.save({ session });
                     }
                     const updated = await Customer.updateOne({ _id: customer._id, role: "CUSTOMER", accountStatus: "ACTIVE" }, { $inc: { totalOrders: 1, version: 1 } }, { session });
                     if (updated.matchedCount !== 1) throw orderError("Customer changed during checkout", 409);
-                    if (calculated.validCouponCode) await Coupon.updateOne({ code: calculated.validCouponCode }, { $inc: { timesUsed: 1, version: 1 } }, { session });
                     order = created;
                     replayed = false;
                 }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
@@ -1575,8 +1551,8 @@ const requestOrderCancellation = async (req, res, next) => {
             || ["SUBMITTED", "CANCEL_REQUESTED", "NEEDS_REVIEW", "SENDING"].includes(initial.velocityDispatch?.state);
 
         if (hasVelocityOrder && initial.velocityDispatch?.state !== "VOIDED") {
-            const request = await requestVelocityOrderCancellation(initial.orderNumber, { knownAwbs });
-            if (request.state === "REQUESTED" || request.state === "AWAITING_VELOCITY_NEW_CANCEL") {
+            const request = await requestVelocityOrderCancellation(initial.orderNumber, { knownAwbs, requestOnly: true });
+            if (["REQUESTED", "AWAITING_VELOCITY_NEW_CANCEL", "AWAITING_ADMIN_CANCEL"].includes(request.state)) {
                 const now = new Date();
                 const reqStatus = request.state === "REQUESTED" ? "CARRIER_CANCEL_REQUESTED" : "REQUESTED";
                 const updated = await Order.findOneAndUpdate({
@@ -1587,7 +1563,8 @@ const requestOrderCancellation = async (req, res, next) => {
                     $set: {
                         "velocityDispatch.state": "CANCEL_REQUESTED",
                         "velocityDispatch.cancelRequestedAt": initial.velocityDispatch.cancelRequestedAt || now,
-                        ...(request.awbs.length ? {
+                        "velocityDispatch.cancelInitiatedBy": initial.velocityDispatch?.cancelInitiatedBy === "ADMIN" ? "ADMIN" : "CUSTOMER",
+                        ...(request.state === "REQUESTED" && request.awbs.length ? {
                             "velocityDispatch.cancelRequestedAwbs": request.awbs,
                             "velocityDispatch.cancelConfirmedAwbs": [],
                         } : {}),
@@ -1744,6 +1721,7 @@ const cancelOrderItems = async (req, res, next) => {
                         $set: {
                             "velocityDispatch.state": "CANCEL_REQUESTED",
                             "velocityDispatch.cancelRequestedAt": new Date(),
+                            "velocityDispatch.cancelInitiatedBy": "ADMIN",
                             "velocityDispatch.cancelRequestedAwbs": request.awbs,
                             "velocityDispatch.cancelConfirmedAwbs": [],
                         },
@@ -1761,14 +1739,14 @@ const cancelOrderItems = async (req, res, next) => {
             } else {
                 const request = await requestVelocityOrderCancellation(initial.orderNumber, { knownAwbs: adminKnownAwbs, allowMissingAsVoided: true });
                 if (request.state !== "VOIDED") {
-                    const updateFields = {};
+                    const updateFields = {
+                        "velocityDispatch.cancelInitiatedBy": "ADMIN",
+                    };
                     if (request.state === "REQUESTED" && request.awbs.length) {
                         updateFields["velocityDispatch.cancelRequestedAwbs"] = request.awbs;
                         updateFields["velocityDispatch.cancelConfirmedAwbs"] = [];
                     }
-                    const pendingOrder = Object.keys(updateFields).length
-                        ? await Order.findByIdAndUpdate(initial._id, { $set: updateFields, $inc: { version: 1 } }, { new: true }).lean()
-                        : await Order.findOne(orderLookup(req.params.id)).lean();
+                    const pendingOrder = await Order.findByIdAndUpdate(initial._id, { $set: updateFields, $inc: { version: 1 } }, { new: true }).lean();
                     return res.status(202).json({
                         success: true,
                         data: pendingOrder,

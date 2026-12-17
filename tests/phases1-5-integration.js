@@ -63,7 +63,6 @@ async function main() {
     const Product = require("../src/models/Product");
     const Category = require("../src/models/Category");
     const Collection = require("../src/models/Collection");
-    const Coupon = require("../src/models/Coupon");
     const Cart = require("../src/models/Cart");
     const Wishlist = require("../src/models/Wishlist");
     const Order = require("../src/models/Order");
@@ -74,7 +73,7 @@ async function main() {
     const Banner = require("../src/models/Banner");
     const { Counter, getNextSequence } = require("../src/models/Counter");
     const auth = require("../src/controllers/authController");
-    for (const model of [Customer, CustomerStatusAudit, Product, Category, Collection, Coupon, Cart, Wishlist, Counter, Order, Review, ReviewMediaAsset, AdminMediaCleanup, Blog, Banner]) await model.createIndexes();
+    for (const model of [Customer, CustomerStatusAudit, Product, Category, Collection, Cart, Wishlist, Counter, Order, Review, ReviewMediaAsset, AdminMediaCleanup, Blog, Banner]) await model.createIndexes();
     if (process.argv.includes("--account-preview")) {
         const password = "LocalProfilePreview!123";
         await Customer.create({
@@ -92,7 +91,6 @@ async function main() {
                 productWeight: 1, dimensions: { length: 10, width: 10, height: 10 }, displayRate: 100, printedMrp: 120,
                 stock: 10, pricePerBaseUnit: 100, paymentMethod: "COD", isPrepaidAllowed: false, isPartialPaymentAllowed: false }]
         });
-        await Coupon.create({ code: "PREVIEW10", valueType: "PERCENTAGE", value: 10, startDate: new Date() });
         server = app.listen(8182, "127.0.0.1");
         await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
         const requests = new Map();
@@ -712,42 +710,6 @@ async function main() {
                 { "x-razorpay-signature": webhookSignature })).status, 400);
         }
 
-        const coupon = await http("POST", "/api/coupons", { code: "check20", valueType: "PERCENTAGE", value: 20, minimumPurchase: 100, startDate: "2020-01-01" }, admin);
-        check(coupon.status, 201);
-        check((await http("PUT", `/api/coupons/${coupon.body.data._id}`, { value: 101 }, admin)).status, 400);
-        check((await http("PUT", `/api/coupons/${coupon.body.data._id}`, { endDate: "2019-01-01" }, admin)).status, 400);
-        check((await http("PUT", `/api/coupons/${coupon.body.data._id}`, { timesUsed: 100 }, admin)).status, 400);
-        const couponList = "/api/coupons/admin/list";
-        check((await http("GET", couponList)).status, 401);
-        check((await http("GET", couponList, undefined, token)).status, 403);
-        check((await http("GET", couponList + "?limit=101", undefined, admin)).status, 400);
-        const promotion = { valueType: "FIXED_AMOUNT", value: 25.5, minimumPurchase: 100, startDate: "2020-01-01" };
-        const promotionCases = [
-            { code: "QAPROMO-INACTIVE", status: "INACTIVE" },
-            { code: "QAPROMO-EXPIRED", endDate: "2020-12-31" },
-            { code: "QAPROMO-SCHEDULED", startDate: "2099-01-01" },
-        ];
-        for (const fields of promotionCases) {
-            const saved = await http("POST", "/api/coupons", { ...promotion, ...fields }, admin);
-            check(saved.status, 201);
-            const status = fields.code.split("-").at(-1);
-            const results = await http("GET", couponList + "?search=qapromo&status=" + status, undefined, admin);
-            check(results.body.data.map(row => [row.code, row.effectiveStatus, row.timesUsed]), [[fields.code, status, 0]]);
-            check((await http("GET", "/api/coupons/" + fields.code)).status, 404);
-        }
-        const promotionPage = await http("GET", couponList + "?search=qapromo&limit=2&page=2", undefined, admin);
-        check(promotionPage.body.total, 3);
-        check(promotionPage.body.data.length, 1);
-        check(promotionPage.headers.get("cache-control"), "private, no-store");
-        check((await http("GET", couponList + "?search=%2E%2A", undefined, admin)).body.total, 0);
-        check((await http("POST", "/api/coupons", { ...promotion, code: "QAPROMO-INACTIVE" }, admin)).status, 409);
-        check((await http("POST", "/api/coupons", { ...promotion, code: "QAPROMO-DATE", startDate: "2020-02-31" }, admin)).status, 400);
-        check((await http("PUT", "/api/coupons/QAPROMO-INACTIVE", { status: "ACTIVE", value: 26.75 }, admin)).body.data.value, 26.75);
-        const publicPromotion = await http("GET", "/api/coupons/QAPROMO-INACTIVE");
-        check(publicPromotion.status, 200);
-        check(Object.hasOwn(publicPromotion.body.data, "timesUsed"), false);
-        check((await http("DELETE", "/api/coupons/QAPROMO-INACTIVE", undefined, admin)).status, 200);
-        check((await http("GET", "/api/coupons/QAPROMO-INACTIVE")).status, 404);
         const item = { productId, variantId, quantity: 2 };
         const key = randomUUID();
         const add = await http("POST", "/api/cart/items", item, token, { "Idempotency-Key": key });
@@ -758,17 +720,11 @@ async function main() {
         check((await http("PUT", `/api/cart/items/${product.variants[0].sku}`, { quantity: 2 }, token)).status, 200, "Legacy SKU URLs resolve against the current catalogue");
         check((await http("POST", "/api/cart/items", item, token, { "Idempotency-Key": key })).body.operation.replayed, true);
         check((await http("POST", "/api/cart/items", { ...item, quantity: 3 }, token, { "Idempotency-Key": key })).status, 409);
-        check((await http("POST", "/api/cart/apply-coupon", { couponCode: "CHECK20" }, token)).body.data.total, 159.92);
-        const removedCoupon = await http("DELETE", "/api/cart/coupon", undefined, token);
-        check(removedCoupon.status, 200);
-        check(removedCoupon.body.data.total, 199.9);
-        check(removedCoupon.body.data.discountAmount, 0);
-        check((await http("POST", "/api/cart/apply-coupon", { couponCode: "CHECK20" }, token)).body.data.total, 159.92);
         const { stock: initialStock, ...variantDetails } = product.variants[0];
         check((await http("PUT", `/api/products/${productId}`, {
             variants: [{ ...variantDetails, displayRate: 110 }]
         }, admin)).status, 200);
-        check((await http("GET", "/api/cart", undefined, token)).body.data.total, 176, "Cart uses changed price");
+        check((await http("GET", "/api/cart", undefined, token)).body.data.total, 220, "Cart uses changed price");
         const line2 = { productId: String(product2._id), variantId: String(product2.variants[0]._id), quantity: 1 };
         const migKey = randomUUID();
         check((await http("POST", "/api/cart/migrate", { items: [line2] }, token, { "Idempotency-Key": migKey })).status, 200);
@@ -790,12 +746,12 @@ async function main() {
         check((await http("POST", "/api/cart/items/bulk", batch, token, { "Idempotency-Key": bulkKey })).body.operation.replayed, true);
         check((await http("PUT", `/api/cart/items/${variantId}`, { quantity: 2 }, token)).status, 200);
         check((await http("PUT", `/api/cart/items/${line2.variantId}`, { quantity: 1 }, token)).status, 200);
-        check((await http("POST", "/api/orders", { paymentType: "COD", shippingAddress: { ...addr, district: "Rejected" }, items: [item], couponCode: "CHECK20" }, token, { "Idempotency-Key": randomUUID() })).status, 400);
+        check((await http("POST", "/api/orders", { paymentType: "COD", shippingAddress: { ...addr, district: "Rejected" }, items: [item] }, token, { "Idempotency-Key": randomUUID() })).status, 400);
         const checkoutKey = randomUUID();
         const checkout = storefront
             ? storefront.checkoutOrderPayload({ paymentType: "COD", shippingAddress: addr, items: [{ ...item, sku: "ignored", price: 1 }],
-                couponCode: "CHECK20", note: "", idempotencyKey: checkoutKey })
-            : { paymentType: "COD", shippingAddress: addr, items: [item], couponCode: "CHECK20" };
+                note: "", idempotencyKey: checkoutKey })
+            : { paymentType: "COD", shippingAddress: addr, items: [item] };
         const cod = await http("POST", "/api/orders", checkout, token, { "Idempotency-Key": checkoutKey });
         check(cod.status, 201, JSON.stringify(cod.body));
         const { orderDateKey } = require("../src/models/Counter");
@@ -806,7 +762,7 @@ async function main() {
             check(order.name, cod.body.orderNumber);
             check(order.shippingAddress.address1, addr.addressLine1);
             check(order.lineItems[0].name, product.title);
-            check(order.total, 176);
+            check(order.total, 220);
             check(storefront.getOrderFromResponse({ success: true, orderNumber: order.name, paymentStatus: "authorized" }), null);
             const history = await http("GET", `/api/orders/customer/${encodeURIComponent(addr.phoneNumber)}`, undefined, token);
             check(history.status, 200);
@@ -872,8 +828,7 @@ async function main() {
         check(retainedOrder.customerSnapshot.phoneNumber, phone, "Permanent deletion retains the order customer snapshot");
         const deletionAudit = await CustomerStatusAudit.findOne({ customerId: String(id), newStatus: "DELETED" }).lean();
         check(deletionAudit?.previousStatus, "SUSPENDED", "Permanent deletion is audited");
-        check(persistedOrder.coupon.discountAmount, 44);
-        check(persistedOrder.financialSummary.currentOrderTotal, 176);
+        check(persistedOrder.financialSummary.currentOrderTotal, 220);
         check(persistedOrder.items[0].categoryId, String(child._id));
         check(persistedOrder.items[0].productId, productId);
         check(persistedOrder.items[0].variantSku, product.variants[0].sku);
@@ -901,8 +856,6 @@ async function main() {
             const afterRead = await mongoose.connection.collection("orders").findOne({ _id: persistedOrder._id });
             check(afterRead.items, beforeRead.items, "Order reads preserve historical snapshots");
         }
-        check((await Coupon.findOne({ code: "CHECK20" })).timesUsed, 1, "Coupon usage changes only on committed order creation");
-        check((await http("GET", couponList + "?search=check20&status=ACTIVE", undefined, admin)).body.data[0].timesUsed, 1);
         check((await Cart.findOne({ customerId: id })).items.length, 1, "Checkout preserves the unrelated cart line");
         check((await http("POST", "/api/cart/items", item, token)).status, 200);
         const stockBeforeAdjustment = (await Product.findById(productId)).variants.id(variantId).stock;
@@ -937,21 +890,19 @@ async function main() {
         const clearedCart = await http("DELETE", "/api/cart", undefined, token);
         check(clearedCart.status, 200);
         check(clearedCart.body.data.items, []);
-        check(clearedCart.body.data.couponCode, "");
         check((await Cart.findOne({ customerId: id })).items.length, 0);
         if (phase6Cod) await require("./part6-cod-integration")({ http, check, admin, token, customerId: id, addr, makeProduct, scoped,
-            models: { Customer, Product, Category, Collection, Coupon, Cart, Wishlist, Counter, Order } });
+            models: { Customer, Product, Category, Collection, Cart, Wishlist, Counter, Order } });
         if (phase6Reservations) await require("./part6-reservations-integration")({ http, check, admin, token, customerId: id, addr, makeProduct, scoped,
-            models: { Customer, Product, Category, Collection, Coupon, Cart, Wishlist, Counter, Order } });
+            models: { Customer, Product, Category, Collection, Cart, Wishlist, Counter, Order } });
         if (phase6Payments) await require("./part6-payments-integration")({ http, check, token, customerId: id, addr, makeProduct,
-            models: { Customer, Product, Coupon, Cart, Order } });
+            models: { Customer, Product, Cart, Order } });
         if (phase6Operations) await require("./part6-operations-integration")({ http, check, admin, token, customerId: id, addr, makeProduct,
             models: { Product, Order } });
         const reviewPayload = { productId, title: "A useful product", comment: "I tested this product in my garden.", rating: 5 };
         const listReviews = () => http("GET", `/api/reviews?productId=${productId}`);
         const submitReview = fields => http("POST", "/api/reviews", { ...reviewPayload, ...fields }, token);
-        check((await http("GET", "/api/reviews/me")).status, 401);
-        check((await http("GET", "/api/reviews/me", undefined, admin)).status, 403);
+        check((await http("GET", "/api/reviews/me", undefined, token)).status, 404);
         const eligibilityBefore = await http("GET", `/api/reviews/eligibility?productId=${productId}`, undefined, token);
         check(eligibilityBefore.status, 200);
         check(eligibilityBefore.headers.get("cache-control"), "private, no-store");
@@ -963,19 +914,20 @@ async function main() {
         const firstReview = submissions.find(result => result.status === 201).body.review;
         check(firstReview.customerName, "Ramesh Kumar");
         check(firstReview.isVerifiedBuyer, false);
-        const myReviews = await http("GET", "/api/reviews/me", undefined, token);
-        check(myReviews.status, 200);
-        check(myReviews.headers.get("cache-control"), "private, no-store");
-        check(myReviews.body.reviews[0].status, "PENDING");
-        check((await http("GET", "/api/reviews/me", undefined, otherLogin.body.token)).body.total, 0, "Review history is scoped to the signed-in customer");
+        const ownReviews = await http("GET", `/api/reviews?productId=${productId}`, undefined, token);
+        check(ownReviews.headers.get("cache-control"), "private, no-store");
+        check(ownReviews.body.reviews[0].id, firstReview.id);
+        check(ownReviews.body.reviews[0].isOwnReview, true);
+        const otherReviews = await http("GET", `/api/reviews?productId=${productId}`, undefined, otherLogin.body.token);
+        check(Boolean(otherReviews.body.reviews[0].isOwnReview), false);
         check((await http("GET", `/api/reviews/eligibility?productId=${productId}`, undefined, token)).body.eligibility.reason, "REVIEW_ALREADY_EXISTS");
         check((await http("GET", "/api/reviews/admin", undefined, token)).status, 403);
-        const reviewQueue = await http("GET", "/api/reviews/admin?status=PENDING", undefined, admin);
+        const reviewQueue = await http("GET", "/api/reviews/admin?status=APPROVED", undefined, admin);
         check(reviewQueue.status, 200);
         check(reviewQueue.headers.get("cache-control"), "private, no-store");
         check(reviewQueue.body.reviews[0].id, firstReview.id);
         check(reviewQueue.body.reviews[0].product.title, product.title);
-        check((await listReviews()).body.total, 0);
+        check((await listReviews()).body.total, 1);
         const reviewPath = `/api/reviews/${firstReview.id}`;
         check((await http("PATCH", `${reviewPath}/status`, { status: "APPROVED" }, token)).status, 403);
         check((await http("PATCH", `${reviewPath}/status`, { status: "APPROVED" }, admin)).status, 200);
@@ -983,7 +935,7 @@ async function main() {
         check((await listReviews()).body.stats.totalReviews, 1);
         check((await http("PATCH", `${reviewPath}/status`, { status: "REJECTED" }, admin)).status, 200);
         check((await Product.findById(productId)).totalReviews, 0);
-        check((await http("GET", "/api/reviews/me", undefined, token)).body.reviews[0].status, "REJECTED");
+        check((await http("GET", `/api/reviews/eligibility?productId=${productId}`, undefined, token)).body.eligibility.existingReview.status, "REJECTED");
         check((await submitReview()).status, 409);
         check((await http("DELETE", reviewPath, undefined, admin)).status, 200);
         check((await Review.findById(firstReview.id)).isDeleted, true);

@@ -64,13 +64,6 @@ const createCheckoutQuote = async (req, res, next) => {
         if (body.items !== undefined && !Array.isArray(body.items)) {
             throw orderError("Provide one valid checkout item array", 400);
         }
-        if (body.couponCode !== undefined && typeof body.couponCode !== "string") {
-            throw orderError("Provide one valid coupon code", 400);
-        }
-        if (typeof body.couponCode === "string" && body.couponCode.length > 64) {
-            throw orderError("Invalid coupon code", 400);
-        }
-
         const shippingAddress = await checkoutAddress(body.shippingAddress, customer);
         const customerId = String(customer._id);
         const cart = checkoutMode === "CART" ? await Cart.findOne({ customerId }).lean() : null;
@@ -85,16 +78,12 @@ const createCheckoutQuote = async (req, res, next) => {
         if (checkoutMode === "BUY_NOW" && lines.length !== 1) {
             throw orderError("Buy Now checkout must contain exactly one product pack", 400);
         }
-        const couponCode = body.couponCode !== undefined
-            ? body.couponCode.trim().toUpperCase()
-            : (checkoutMode === "CART" ? String(cart?.couponCode || "").trim().toUpperCase() : "");
-
         let paymentType = requestedPaymentType;
-        let preQuote = await calculateOrderTotals(lines, couponCode, null, paymentType, percentage);
+        let preQuote = await calculateOrderTotals(lines, null, paymentType, percentage);
         if (!paymentType) {
             paymentType = preQuote.allowedPaymentTypes[0] || null;
             if (!paymentType) throw orderError("No payment method is available for this checkout", 409, "PAYMENT_NOT_AVAILABLE");
-            preQuote = await calculateOrderTotals(lines, couponCode, null, paymentType, percentage);
+            preQuote = await calculateOrderTotals(lines, null, paymentType, percentage);
         }
 
         const shipping = await getCheckoutShippingQuote({
@@ -108,7 +97,7 @@ const createCheckoutQuote = async (req, res, next) => {
             packageSummary: preQuote.packageSummary,
         });
 
-        const calculated = await calculateOrderTotals(lines, couponCode, null, paymentType, percentage, {
+        const calculated = await calculateOrderTotals(lines, null, paymentType, percentage, {
             applyPolicyCharges: true,
             waiveCustomerDeliveryAndCodCharges: true,
             providerDeliveryCost: shipping.deliveryCharges,
@@ -133,7 +122,6 @@ const createCheckoutQuote = async (req, res, next) => {
             itemsHash: hashNormalizedLines(lines),
             shippingAddress,
             addressHash: hashAddress(shippingAddress),
-            couponCode: calculated.validCouponCode || "",
             paymentType,
             advancePercentage: calculated.advancePercentage,
             allowedPaymentTypes: calculated.allowedPaymentTypes,
@@ -180,8 +168,6 @@ const createCheckoutQuote = async (req, res, next) => {
                 advancePercentage: quoteDoc.advancePercentage,
                 minimumPartialPaymentPercentage: calculated.minimumPartialPaymentPercentage,
                 allowedPaymentTypes: quoteDoc.allowedPaymentTypes,
-                couponCode: quoteDoc.couponCode,
-                coupon: calculated.couponSnapshot,
                 pricing: quoteDoc.pricing,
                 // Provider and courier costs are internal reconciliation data.
                 // Customer charges are already available under pricing.

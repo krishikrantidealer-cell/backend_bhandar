@@ -16,7 +16,6 @@ const ProcessedReceiptSchema = new mongoose.Schema({
 const CartSchema = new mongoose.Schema({
     customerId: { type: String, required: true, unique: true, index: true },
     items: { type: [CartItemSchema], default: [] },
-    couponCode: { type: String, default: "", uppercase: true, trim: true, maxlength: 64 },
     processedMigrations: { type: [ProcessedReceiptSchema], default: [], select: false },
     processedBulkAdds: { type: [ProcessedReceiptSchema], default: [], select: false },
     processedSingleAdds: { type: [ProcessedReceiptSchema], default: [], select: false }

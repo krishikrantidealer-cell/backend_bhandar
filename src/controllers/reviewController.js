@@ -63,23 +63,6 @@ function pagination(query, maxLimit = 50) {
     return { page, limit, skip: (page - 1) * limit };
 }
 
-exports.getMyReviews = async (req, res, next) => {
-    try {
-        res.set("Cache-Control", "private, no-store");
-        const customer = await Customer.findByAnyId(req.user.id).select("_id isPhoneVerified isProfileComplete").lean();
-        if (!customer) return res.status(404).json({ success: false, message: "Customer not found" });
-        const { page, limit, skip } = pagination(req.query, 50);
-        const filter = { customerId: customer._id, isDeleted: false };
-        const [total, rows] = await Promise.all([
-            Review.countDocuments(filter),
-            Review.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit).lean()
-        ]);
-        const isVerifiedCustomer = Boolean(customer.isPhoneVerified && customer.isProfileComplete);
-        const reviews = await Promise.all(rows.map((review) => reviewView(review, { includeStatus: true, isVerifiedCustomer })));
-        return res.json({ success: true, total, page, limit, pages: Math.ceil(total / limit), reviews });
-    } catch (error) { return next(error); }
-};
-
 exports.getReviewEligibility = async (req, res, next) => {
     try {
         res.set("Cache-Control", "private, no-store");
@@ -157,14 +140,24 @@ exports.getReviews = async (req, res, next) => {
 
         const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
         const limit = Math.max(1, Math.min(MAX_PAGE_SIZE, Number.parseInt(req.query.limit, 10) || MAX_PAGE_SIZE));
-        const [total, reviews, aggregates] = await Promise.all([
+        const ownReview = req.user?.role === "customer" && mongoose.isObjectIdOrHexString(req.user.id)
+            ? await Review.findOne({ ...filter, customerId: req.user.id }).lean()
+            : null;
+        const offset = (page - 1) * limit;
+        const otherFilter = ownReview ? { ...filter, _id: { $ne: ownReview._id } } : filter;
+        const otherLimit = limit - (ownReview && page === 1 ? 1 : 0);
+        const [total, otherReviews, aggregates] = await Promise.all([
             Review.countDocuments(filter),
-            Review.find(filter).sort({ createdAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+            otherLimit > 0
+                ? Review.find(otherFilter).sort({ createdAt: -1, _id: -1 })
+                    .skip(Math.max(0, offset - (ownReview ? 1 : 0))).limit(otherLimit).lean()
+                : Promise.resolve([]),
             Review.aggregate([
                 { $match: approved },
                 { $group: { _id: "$rating", count: { $sum: 1 }, sum: { $sum: "$rating" } } }
             ])
         ]);
+        const reviews = ownReview && page === 1 ? [ownReview, ...otherReviews] : otherReviews;
 
         const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
         let sum = 0;
@@ -183,6 +176,7 @@ exports.getReviews = async (req, res, next) => {
         const verifiedCustomerIds = await loadVerifiedCustomerIds(reviews);
         const formatted = await Promise.all(reviews.map(async (review) => ({
             id: review._id.toString(),
+            ...(ownReview && String(review._id) === String(ownReview._id) ? { isOwnReview: true } : {}),
             productId: review.productId,
             customerName: review.isAnonymous ? "Anonymous" : ([review.firstName, review.lastName].filter(Boolean).join(" ") || "Customer"),
             isAnonymous: Boolean(review.isAnonymous),
@@ -233,7 +227,7 @@ exports.createReview = async (req, res, next) => {
         if (video && !validUrl(video)) return res.status(400).json({ success: false, message: "video must be a valid HTTPS URL" });
         await Review.init();
         if (await Review.exists({ customerId: customer._id, productId: product._id, isDeleted: false })) {
-            return res.status(409).json({ success: false, message: "You already have a review for this product" });
+            return res.status(409).json({ success: false, code: "REVIEW_ALREADY_EXISTS", message: "You already have a review for this product" });
         }
 
         const submittedMediaUrls = images.map(url => ({ url, type: "image" }));
@@ -322,7 +316,7 @@ exports.createReview = async (req, res, next) => {
         if (claimedObjectNames.length && ownerId) await releaseStagedMedia(claimedObjectNames, ownerId).catch(() => {});
         await cleanupReviewMediaBatch().catch(() => {});
         if (error.code === 11000 && error.keyPattern?.customerId && error.keyPattern?.productId) {
-            return res.status(409).json({ success: false, message: "You already have a review for this product" });
+            return res.status(409).json({ success: false, code: "REVIEW_ALREADY_EXISTS", message: "You already have a review for this product" });
         }
         return next(error);
     }

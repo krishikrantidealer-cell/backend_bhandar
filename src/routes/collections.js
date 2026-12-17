@@ -28,6 +28,7 @@ const validateCollectionWrite = validateRequest({ body: {
     name: { type: "string", required: true, nonEmpty: true, maxLength: 120 },
     slug: { type: "string", maxLength: 120 }, description: { type: "string", maxLength: 5000 },
     priority: { type: "integer", min: 0 }, isActive: { type: "boolean" }, showInCollections: { type: "boolean" },
+    showOnHome: { type: "boolean" }, homeOrder: { type: "integer", min: 0 },
     bannerTitle: { type: "string", maxLength: 160 }, bannerImage: { type: "string", maxLength: 2048 },
     stripBanner: { type: "string", maxLength: 2048 }, headingType: { type: "string", enum: ["strip_banner", "text", "both"] },
     subCollections: { type: "array", maxItems: 100 }
@@ -38,6 +39,7 @@ const validateCollectionProducts = validateRequest({ body: {
 
 // Public
 router.get("/", cachePublic("taxonomy", 45), getCollections);
+router.get("/homepage/collections", cachePublic("taxonomy", 45), require("../controllers/collectionController").getHomeCollections);
 // Admin reads must precede the public /:slug route.
 router.get("/admin", authMiddleware, adminMiddleware, validateAdminCollectionList, getAdminCollections);
 router.get("/admin/:id", authMiddleware, adminMiddleware, validateAdminCollectionId, getAdminCollectionById);

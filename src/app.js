@@ -7,7 +7,6 @@ const categoryRoutes = require("./routes/categories");
 const collectionRoutes = require("./routes/collections");
 const customerRoutes = require("./routes/customers");
 const orderRoutes = require("./routes/orders");
-const couponRoutes = require("./routes/coupons");
 const cartRoutes = require("./routes/cart");
 const authRoutes = require("./routes/auth");
 const bannerRoutes = require("./routes/banners");
@@ -66,7 +65,7 @@ app.use(createPublicReadCapacity());
 // ===== Routes =====
 app.use([
     "/api/products", "/api/categories", "/api/customers", "/api/orders",
-    "/api/coupons", "/api/banners", "/api/blogs", "/api/reviews",
+    "/api/banners", "/api/blogs", "/api/reviews",
     "/api/admin/storefront", "/api/admin/pricing-policy", "/api/auth/verify-otp",
     "/api/webhooks/razorpay", "/api/webhooks/velocity",
 ], notifyAfterWrite(markDashboardChanged));
@@ -88,13 +87,11 @@ app.use("/api/banners", notifyAfterWrite(() => invalidatePublic("banners")));
 app.use("/api/reviews", notifyAfterWrite(() => invalidatePublic("reviews", "products")));
 app.use("/api/products", notifyAfterWrite(() => invalidatePublic("reviews", "taxonomy", "banners")));
 app.use("/api/blogs", notifyAfterWrite(() => invalidatePublic("blogs")));
-app.use("/api/coupons", notifyAfterWrite(() => invalidatePublic("coupons")));
 app.use("/api/products", productRoutes);
 app.use("/api/categories", categoryRoutes);
 app.use("/api/collections", collectionRoutes);
 app.use("/api/customers", customerRoutes);
 app.use("/api/orders", orderRoutes);
-app.use("/api/coupons", couponRoutes);
 app.use("/api/cart", cartRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/banners", bannerRoutes);
@@ -103,7 +100,6 @@ app.use("/api/upload", uploadRoutes);
 app.use("/api/reviews", reviewRoutes);
 app.use("/api/wishlist", wishlistRoutes);
 app.use("/api/blogs", blogRoutes);
-app.use("/api/storefront/home-sections", require("./routes/homeSections"));
 app.use("/api/storefront", storefrontRoutes);
 app.use("/api/admin/storefront", adminStorefrontRoutes);
 app.use("/api/checkout", checkoutPublicRoutes);

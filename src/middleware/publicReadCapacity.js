@@ -1,6 +1,6 @@
 // Per-instance protection for expensive reads. The ingress can additionally enforce per-IP limits.
-const catalogRead = /^\/api\/(?:products(?:\/(?:category\/)?[^/]+)?|categories(?:\/[^/]+)?|collections(?:\/[^/]+)?|banners|blogs(?:\/[^/]+)?|coupons(?:\/[^/]+)?|reviews|storefront(?:\/pages\/[^/]+)?|checkout\/serviceability)\/?$/i;
-const adminPath = /^\/api\/(?:products|categories|collections|blogs|coupons)\/admin(?:\/|$)/i;
+const catalogRead = /^\/api\/(?:products(?:\/(?:category\/)?[^/]+)?|categories(?:\/[^/]+)?|collections(?:\/[^/]+)?|banners|blogs(?:\/[^/]+)?|reviews|storefront(?:\/pages\/[^/]+)?|checkout\/serviceability)\/?$/i;
+const adminPath = /^\/api\/(?:products|categories|collections|blogs)\/admin(?:\/|$)/i;
 
 function createPublicReadCapacity(limit = 48) {
     let active = 0;

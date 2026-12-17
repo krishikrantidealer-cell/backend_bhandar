@@ -9,7 +9,6 @@ const Product = require('../src/models/Product');
 const Order = require('../src/models/Order');
 const Customer = require('../src/models/Customer');
 const Category = require('../src/models/Category');
-const Coupon = require('../src/models/Coupon');
 const OfflineCase = require('../src/models/OfflineCase');
 const ManualRefundLedger = require('../src/models/ManualRefundLedger');
 const ShipmentOperation = require('../src/models/ShipmentOperation');
@@ -36,7 +35,6 @@ test('real MongoDB aggregations: boundaries, totals, filters, pagination and emp
     ]),
     Category.collection.insertMany([{isActive:true}, {isActive:false}]),
     Customer.collection.insertMany([{role:'CUSTOMER', accountStatus:'ACTIVE', createdAt:new Date('2026-11-29T18:30:00Z')}, {role:'ADMIN', accountStatus:'ACTIVE', createdAt:now}]),
-    Coupon.collection.insertMany([{status:'ACTIVE',startDate:new Date('2026-11-01'),endDate:null}, {status:'ACTIVE',startDate:new Date('2026-12-01')}, {status:'ACTIVE',startDate:new Date('2026-01-01'),endDate:new Date('2026-11-01')}]),
     Order.collection.insertMany([
       order('before', '2026-11-29T18:29:59Z'), order('boundary', '2026-11-29T18:30:00Z'),
       order('held-old', '2026-10-01', 'HOLD'), order('returned', '2026-11-30T01:00:00Z', 'DELIVERED', [item('RETURN_REQUESTED')]),
@@ -74,9 +72,6 @@ test('real MongoDB aggregations: boundaries, totals, filters, pagination and emp
   assert.equal(data.summary.totalCustomers, 1);
   assert.equal(data.summary.blockedCustomers, 0);
   assert.equal(data.summary.newCustomers, 1);
-  assert.equal(data.summary.activeCoupons, 1);
-  assert.equal(data.summary.scheduledCoupons, 1);
-  assert.equal(data.summary.expiredCoupons, 1);
   assert.equal(data.summary.openOfflineCaseCount, 1);
   assert.equal(data.summary.pendingManualRefundCount, 2);
   assert.equal(data.summary.completedManualRefundCount, 1);

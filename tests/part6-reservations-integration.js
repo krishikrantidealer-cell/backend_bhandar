@@ -4,7 +4,7 @@ const mongoose = require("mongoose");
 const { orderDateKey } = require("../src/models/Counter");
 
 module.exports = async function verifyReservations({ http, check, admin, token, customerId, addr, makeProduct, models }) {
-    const { Product, Customer, Coupon, Cart, Counter, Order } = models;
+    const { Product, Customer, Cart, Counter, Order } = models;
     const counterId = `orderNumber:${orderDateKey(new Date())}`;
     const { releaseRazorpayReservation, releaseExpiredRazorpayReservations } = require("../src/controllers/orderController");
     const originalFetch = global.fetch;
@@ -78,8 +78,7 @@ module.exports = async function verifyReservations({ http, check, admin, token, 
         const init = (body, key = randomUUID()) => http("POST", "/api/orders/razorpay", body, token, { "Idempotency-Key": key });
         const lookup = key => Order.findOne({ customerId, idempotencyKey: key });
         const stock = async product => (await Product.findById(product._id)).variants[0].stock;
-        const counters = async () => ({ customer: (await Customer.findByAnyId(customerId)).totalOrders,
-            coupons: (await Coupon.find({}).sort({ code: 1 }).lean()).map(c => [c.code, c.timesUsed]) });
+        const counters = async () => ({ customer: (await Customer.findByAnyId(customerId)).totalOrders });
         await http("DELETE", "/api/cart", undefined, token);
         await http("POST", "/api/cart/items", line(first), token);
         const initialCart = await Cart.collection.findOne({ customerId });
@@ -120,7 +119,7 @@ module.exports = async function verifyReservations({ http, check, admin, token, 
         check(reserved.overallStatus, "PENDING");
         check(Math.round(reserved.items.reduce((s, i) => s + i.advanceAllocatedAtCheckout, 0) * 100), 12000);
         check(await Cart.collection.findOne({ customerId }), initialCart, "Initiation does not clear the cart");
-        check(await counters(), initialCounters, "Initiation does not increment customer/coupon counters");
+        check(await counters(), initialCounters, "Initiation does not increment customer counters");
         const expiry = reserved.inventoryReservationExpiresAt.getTime();
         await Product.updateOne({ _id: second._id }, { $set: { "variants.0.displayRate": 210 } });
         const replay = await init(original, key);

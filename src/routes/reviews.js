@@ -2,7 +2,7 @@ const express = require("express");
 const { cachePublic } = require("../services/publicCache");
 const router = express.Router();
 const reviewController = require("../controllers/reviewController");
-const { authMiddleware, adminMiddleware } = require("../middleware/auth");
+const { authMiddleware, optionalAuthMiddleware, adminMiddleware } = require("../middleware/auth");
 const validateRequest = require("../middleware/validateRequest");
 const { adminWriteRateLimiter } = require("../middleware/rateLimiter");
 
@@ -35,11 +35,6 @@ const allowQueryKeys = (...allowed) => (req, res, next) => {
     return next();
 };
 
-const validateCustomerReviewQuery = validateRequest({ query: {
-    page: { type: "integer", min: 1, max: 10000 },
-    limit: { type: "integer", min: 1, max: 50 }
-} });
-
 const validateEligibilityQuery = validateRequest({ query: {
     productId: { type: "string", required: true, pattern: /^[a-fA-F0-9]{24}$/ }
 } });
@@ -52,10 +47,15 @@ const validateAdminReviewQuery = validateRequest({ query: {
     rating: { type: "integer", min: 1, max: 5 }
 } });
 
-router.get("/me", authMiddleware, customerOnly, allowQueryKeys("page", "limit"), validateCustomerReviewQuery, reviewController.getMyReviews);
 router.get("/eligibility", authMiddleware, customerOnly, allowQueryKeys("productId"), validateEligibilityQuery, reviewController.getReviewEligibility);
 router.get("/admin", authMiddleware, adminMiddleware, allowQueryKeys("page", "limit", "status", "productId", "rating"), validateAdminReviewQuery, reviewController.getAdminReviews);
-router.get("/", validateReviewQuery, cachePublic("reviews", 15), reviewController.getReviews);
+const publicReviewCache = cachePublic("reviews", 15);
+router.get("/", validateReviewQuery, (req, res, next) => {
+    res.vary("Authorization");
+    if (!req.headers.authorization) return publicReviewCache(req, res, next);
+    res.set("Cache-Control", "private, no-store");
+    return optionalAuthMiddleware(req, res, next);
+}, reviewController.getReviews);
 router.post("/", authMiddleware, validateReviewBody, reviewController.createReview);
 
 router.patch("/:id/status", authMiddleware, adminMiddleware, adminWriteRateLimiter, validateReviewId, validateRequest({

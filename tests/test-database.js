@@ -7,12 +7,15 @@ const database = "krishibhandar_test";
 const marker = "integration-test-database";
 const lock = "integration-test-lock";
 const approved = APPROVED_MONGO_COLLECTION_SET;
+// Existing legacy test data is left untouched. No application model may use it.
+const ignoredTestCollections = new Set(["coupons"]);
 let owner;
 
 async function clearFixtures(db) {
     const names = await db.listCollections({}, { nameOnly: true }).toArray();
-    for (const { name } of names) assert.ok(approved.has(name), `Unexpected collection in test database: ${name}`);
+    for (const { name } of names) assert.ok(approved.has(name) || ignoredTestCollections.has(name), `Unexpected collection in test database: ${name}`);
     for (const { name } of names) {
+        if (ignoredTestCollections.has(name)) continue;
         const filter = name === "counters" ? { _id: { $nin: [marker, lock] } } : {};
         await db.collection(name).deleteMany(filter);
     }

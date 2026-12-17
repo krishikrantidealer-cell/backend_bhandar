@@ -69,7 +69,7 @@ const openapi = {
     servers: [{ url: "/", description: "Current API origin" }],
     tags: [
         { name: "Catalog" }, { name: "Authentication" }, { name: "Customer" },
-        { name: "Cart" }, { name: "Coupons" }, { name: "Reviews" },
+        { name: "Cart" }, { name: "Reviews" },
         { name: "Orders" }, { name: "Media" }, { name: "Wishlist" }, { name: "Blogs" }, { name: "Admin Dashboard" }, { name: "Admin Products" }, { name: "Admin Categories" }, { name: "Admin Collections" },
     ],
     paths: {
@@ -132,7 +132,7 @@ const openapi = {
         } },
         "/api/checkout/quote": { post: {
             tags: ["Orders"], security: bearer, summary: "Compute an authoritative checkout quote",
-            description: "Customer only, rate-limited per customer and IP, with Cache-Control: private, no-store. Reads current catalog pricing, stock, package weight/dimensions, payment eligibility, coupon rules, and the configured shipping quote provider (CHECKOUT_SHIPPING_PROVIDER=shiprocket|velocity) without mutating stock, cart, or coupon counters. Persists a 15-minute single-use quoteId bound to checkoutMode, item, address, coupon, paymentType, and package-measurement hashes. BUY_NOW quotes contain exactly one product pack and never read or mutate the customer's cart. Stable error codes: SHIPPING_QUOTE_UNCONFIGURED (503), SHIPPING_QUOTE_UNAVAILABLE (503), SHIPPING_QUOTE_INVALID (502), SHIPPING_NO_VALID_RATE (502), DELIVERY_UNSERVICEABLE (409), PACKAGE_DATA_INCOMPLETE (409), QUOTE_RATE_LIMITED (429).",
+            description: "Customer only, rate-limited per customer and IP, with Cache-Control: private, no-store. Reads current catalog pricing, stock, package weight/dimensions, payment eligibility, and the configured shipping quote provider (CHECKOUT_SHIPPING_PROVIDER=shiprocket|velocity) without mutating stock, cart,. Persists a 15-minute single-use quoteId bound to checkoutMode, item, address, paymentType, and package-measurement hashes. BUY_NOW quotes contain exactly one product pack and never read or mutate the customer's cart. Stable error codes: SHIPPING_QUOTE_UNCONFIGURED (503), SHIPPING_QUOTE_UNAVAILABLE (503), SHIPPING_QUOTE_INVALID (502), SHIPPING_NO_VALID_RATE (502), DELIVERY_UNSERVICEABLE (409), PACKAGE_DATA_INCOMPLETE (409), QUOTE_RATE_LIMITED (429).",
             requestBody: jsonBody("CheckoutQuoteRequest"),
             responses: { "201": response("Checkout quote", "CheckoutQuoteResponse"), "409": errorResponse, "429": errorResponse, "502": errorResponse, "503": errorResponse, ...commonErrors },
         } },
@@ -286,34 +286,6 @@ const openapi = {
             delete: { tags: ["Catalog"], summary: "Delete a banner (admin only)", security: bearer, parameters: [idParam("id")],
                 responses: { "200": response("Banner deleted"), ...commonErrors } }
         },
-        "/api/coupons": { get: {
-            tags: ["Coupons"], summary: "List coupons", parameters: [
-                ...pagination(250),
-                { name: "status", in: "query", schema: { type: "string", enum: ["ACTIVE", "INACTIVE", "EXPIRED"] } },
-                { name: "search", in: "query", schema: { type: "string", maxLength: 200 } },
-            ], responses: { "200": response("Coupon page", "CouponListResponse"), ...commonErrors },
-        }, post: {
-            tags: ["Admin Coupons"], summary: "Create a coupon", security: bearer,
-            requestBody: jsonBody("CouponCreate"), responses: { "201": response("Created coupon", "CouponWriteResponse"), "409": errorResponse, ...commonErrors }
-        } },
-        "/api/coupons/admin/list": { get: {
-            tags: ["Admin Coupons"], summary: "List admin coupons", security: bearer,
-            description: "Returns every saved coupon unless filtered. An elapsed end date or explicit EXPIRED status takes precedence; an active future coupon is SCHEDULED.",
-            parameters: [
-                { name: "page", in: "query", schema: { type: "integer", minimum: 1, maximum: 1000, default: 1 } },
-                { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100, default: 20 } },
-                { name: "search", in: "query", schema: { type: "string", maxLength: 64 } },
-                { name: "status", in: "query", schema: { type: "string", enum: ["ACTIVE", "INACTIVE", "SCHEDULED", "EXPIRED"] } },
-            ],
-            responses: { "200": response("Admin coupon page", "AdminCouponPage"), ...commonErrors }
-        } },
-        "/api/coupons/{code}": {
-            get: { tags: ["Coupons"], summary: "Get coupon by code", parameters: [idParam("code")], responses: { "200": response("Coupon details"), ...commonErrors } },
-            put: { tags: ["Admin Coupons"], summary: "Update a coupon by ID or code", security: bearer, parameters: [idParam("code")],
-                requestBody: jsonBody("CouponWrite"), responses: { "200": response("Updated coupon", "CouponWriteResponse"), "409": errorResponse, ...commonErrors } },
-            delete: { tags: ["Admin Coupons"], summary: "Delete a coupon by ID or code", security: bearer, parameters: [idParam("code")],
-                responses: { "200": response("Coupon deleted"), ...commonErrors } }
-        },
         "/api/auth/login": { post: {
             tags: ["Authentication"], summary: "Sign in the administrator with email and password",
             requestBody: jsonBody("AdminLoginRequest"), responses: { "200": response("Admin session created", "AdminLoginResponse"), ...commonErrors },
@@ -431,8 +403,8 @@ const openapi = {
             },
         },
         "/api/cart": {
-            get: { tags: ["Cart"], summary: "Get current cart", description: "Customer-only (Cache-Control: private, no-store). Recalculates line prices, stock availability, and coupon eligibility from live catalog and coupon records.", security: bearer, responses: { "200": response("Cart state", "CartResponse"), ...commonErrors } },
-            delete: { tags: ["Cart"], summary: "Clear current cart", description: "Clears cart items and couponCode while preserving active idempotency receipts within the retention window.", security: bearer, responses: { "200": response("Cart cleared", "CartResponse"), ...commonErrors } },
+            get: { tags: ["Cart"], summary: "Get current cart", description: "Customer-only (Cache-Control: private, no-store). Recalculates line prices, stock availability, from the live catalog.", security: bearer, responses: { "200": response("Cart state", "CartResponse"), ...commonErrors } },
+            delete: { tags: ["Cart"], summary: "Clear current cart", description: "Clears cart items while preserving active idempotency receipts within the retention window.", security: bearer, responses: { "200": response("Cart cleared", "CartResponse"), ...commonErrors } },
         },
         "/api/cart/count": { get: { tags: ["Cart"], summary: "Get the authenticated customer's cart item count", security: bearer, responses: { "200": response("Quantity and line count") , ...commonErrors } } },
         "/api/cart/items": {
@@ -465,8 +437,6 @@ const openapi = {
             put: { tags: ["Cart"], summary: "Update or remove a cart variant quantity", security: bearer, parameters: [idParam("variantIdOrSku")], requestBody: jsonBody("CartQuantityRequest"), responses: { "200": response("Updated cart", "CartResponse"), ...commonErrors } },
             delete: { tags: ["Cart"], summary: "Remove a cart variant", security: bearer, parameters: [idParam("variantIdOrSku")], responses: { "200": response("Updated cart", "CartResponse"), ...commonErrors } },
         },
-        "/api/cart/apply-coupon": { post: { tags: ["Cart"], summary: "Apply coupon to current cart", security: bearer, requestBody: jsonBody("ApplyCouponRequest"), "x-postman-body-key": "code", "x-implementation-body-key": "couponCode", responses: { "200": response("Coupon applied", "CartResponse"), ...commonErrors } } },
-        "/api/cart/coupon": { delete: { tags: ["Cart"], summary: "Remove coupon from current cart", security: bearer, responses: { "200": response("Coupon removed", "CartResponse"), ...commonErrors } } },
         "/api/wishlist": {
             get: { tags: ["Wishlist"], summary: "Get the authenticated customer's saved product variants", security: bearer, responses: { "200": response("Variant wishlist", "WishlistResponse"), ...commonErrors } },
             delete: { tags: ["Wishlist"], summary: "Clear the authenticated customer's wishlist", security: bearer, responses: { "200": response("Empty wishlist", "WishlistResponse"), ...commonErrors } },
@@ -519,19 +489,15 @@ const openapi = {
                     ...pagination(10),
                     { name: "rating", in: "query", schema: { type: "integer", minimum: 1, maximum: 5 } },
                     { name: "hasImages", in: "query", schema: { type: "string", enum: ["", "true", "false"] } },
-                ], responses: { "200": response("Review page and aggregate statistics", "ReviewListResponse"), ...commonErrors },
+                ], description: "When a customer bearer token is supplied, the customer's matching approved review appears first. Personalized responses are private and not cached.",
+                responses: { "200": response("Review page and aggregate statistics", "ReviewListResponse"), ...commonErrors },
             },
             post: {
                 tags: ["Reviews"], summary: "Submit a product review", security: bearer, requestBody: jsonBody("ReviewRequest"),
-                description: "Requires an active customer account with an ObjectId. New reviews are pending moderation. The server derives the display name from the account and checks delivered order items to set the informational verified-buyer badge; a delivered purchase is not required to submit. Each customer can have one active review per product.",
+                description: "Requires an active customer account with an ObjectId. The server derives the display name from the account and checks delivered order items to set the informational verified-buyer badge; a delivered purchase is not required to submit. Each customer can have one active review per product.",
                 responses: { "201": response("Review created", "ReviewResponse"), "409": errorResponse, ...commonErrors },
             },
         },
-        "/api/reviews/me": { get: {
-            tags: ["Reviews"], summary: "List the authenticated customer's reviews and moderation statuses", security: bearer,
-            parameters: pagination(50),
-            responses: { "200": response("Private customer review history", "CustomerReviewListResponse"), "403": errorResponse, ...commonErrors },
-        } },
         "/api/reviews/eligibility": { get: {
             tags: ["Reviews"], summary: "Check current review eligibility for a product", security: bearer,
             parameters: [{ name: "productId", in: "query", required: true, schema: { type: "string", pattern: "^[a-fA-F0-9]{24}$" } }],
@@ -570,7 +536,7 @@ const openapi = {
         "/api/orders/razorpay": { post: {
             tags: ["Orders"], summary: "Reserve inventory and initialize PREPAID or PARTIAL checkout", security: bearer,
             parameters: [{ name: "Idempotency-Key", in: "header", required: false, schema: { type: "string", format: "uuid" }, description: "Required unless idempotencyKey is supplied in the JSON body. Reuse the same key for retries." }],
-            description: "New orders use ORD-YYYYMMDD-NNNNNN in India time. Item IDs append a three-digit suffix, for example ORD-20261119-000001-001. Requires a complete customer profile and validated address. Stock and the pending order are reserved transactionally for 15 minutes. Provider initialization occurs outside the transaction using a stable receipt. A 202 response means initialization is in progress: retry the same key after retryAfterSeconds. Provider timeouts retain the reservation for reconciliation; explicit provider rejection releases it. Neither the cart nor Customer/Coupon counters change before payment confirmation. PARTIAL uses the highest cart minimum (at least 10%, at most 99%); the full advance is collected online and the balance is COD. Online advances below INR 1 are rejected. Expired/released keys cannot create another reservation. Captured checkouts replay with paymentAlreadyConfirmed=true.",
+            description: "New orders use ORD-YYYYMMDD-NNNNNN in India time. Item IDs append a three-digit suffix, for example ORD-20261119-000001-001. Requires a complete customer profile and validated address. Stock and the pending order are reserved transactionally for 15 minutes. Provider initialization occurs outside the transaction using a stable receipt. A 202 response means initialization is in progress: retry the same key after retryAfterSeconds. Provider timeouts retain the reservation for reconciliation; explicit provider rejection releases it. Neither the cart nor Customer counters change before payment confirmation. PARTIAL uses the highest cart minimum (at least 10%, at most 99%); the full advance is collected online and the balance is COD. Online advances below INR 1 are rejected. Expired/released keys cannot create another reservation. Captured checkouts replay with paymentAlreadyConfirmed=true.",
             requestBody: jsonBody("OnlineOrderRequest"),
             responses: { "200": response("Provider order ready, or paymentAlreadyConfirmed=true for a captured checkout", "OnlineOrderResponse"),
                 "202": response("Initialization in progress; retry the same key", "PaymentInitializationPending"), "409": errorResponse, ...commonErrors },
@@ -591,7 +557,7 @@ const openapi = {
         }, post: {
             tags: ["Orders"], summary: "Create a COD order or confirm a Razorpay payment", security: bearer,
             parameters: [{ name: "Idempotency-Key", in: "header", required: false, schema: { type: "string", format: "uuid" }, description: "Required unless the JSON idempotencyKey field is supplied. Reuse the key for retries of the same checkout. A different checkout with the same customer/key returns 409." }],
-            description: "New orders use ORD-YYYYMMDD-NNNNNN in India time. Item IDs append a three-digit suffix, for example ORD-20261119-000001-001. Requires a live customer session, completed profile and validated delivery address. COD confirmation is transactional: inventory, order number, customer/coupon counts and purchased cart quantities commit together. Identical retries replay the committed order, even if catalog data changes. Unpurchased and concurrently added cart quantities are preserved. displayRate includes GST; GST is reported inside the total and COD handling is free. Invalid coupons reject checkout. Identity, snapshots and totals are server-owned. payment.status uses created, authorized, captured, refunded or failed.",
+            description: "New orders use ORD-YYYYMMDD-NNNNNN in India time. Item IDs append a three-digit suffix, for example ORD-20261119-000001-001. Requires a live customer session, completed profile and validated delivery address. COD confirmation is transactional: inventory, order number, customer counts and purchased cart quantities commit together. Identical retries replay the committed order, even if catalog data changes. Unpurchased and concurrently added cart quantities are preserved. displayRate includes GST; GST is reported inside the total and COD handling is free. Identity, snapshots and totals are server-owned. payment.status uses created, authorized, captured, refunded or failed.",
             requestBody: { required: true, content: { "application/json": { schema: { oneOf: [{ $ref: "#/components/schemas/CodOrderRequest" }, { $ref: "#/components/schemas/OnlinePaymentConfirmation" }] } } } },
             responses: { "201": response("Order confirmed or replayed", "OrderResponse"), "202": response("Payment authorized or pending; order remains unconfirmed"), "409": errorResponse, ...commonErrors },
         } },
@@ -664,8 +630,8 @@ const openapi = {
             AdminDashboardResponse: { type: "object", required: ["success", "data"], additionalProperties: false, properties: {
                 success: { type: "boolean", enum: [true] },
                 data: { type: "object", required: ["summary", "revenueTrend", "recentOrders", "lowStockVariants", "attentionOrders", "generatedAt"], properties: {
-                    summary: { type: "object", required: ["totalProducts", "activeCategories", "totalOrders", "totalNetOnlineRevenue", "lowStockVariantCount", "activeCoupons", "averageNetOnlineRevenuePerPaidOrder"], properties: {
-                        totalCustomers: { type: "integer" }, newCustomers: { type: "integer" }, blockedCustomers: { type: "integer" }, inactiveProducts: { type: "integer" }, outOfStockVariantCount: { type: "integer" }, attentionOrderCount: { type: "integer" }, pendingFulfillmentCount: { type: "integer" }, totalProducts: { type: "integer" }, activeCategories: { type: "integer" }, totalOrders: { type: "integer" }, totalNetOnlineRevenue: { type: "number", description: "INR online captures less provider-observed gateway refunds." }, lowStockVariantCount: { type: "integer" }, activeCoupons: { type: "integer" }, scheduledCoupons: { type: "integer" }, expiredCoupons: { type: "integer" }, averageNetOnlineRevenuePerPaidOrder: { type: "number", description: "Average across orders with positive net online captures after provider-observed gateway refunds." }, activeBanners: { type: "integer" }, publishedBlogs: { type: "integer" }, draftBlogs: { type: "integer" }, pendingReviews: { type: "integer" }, hasPublishedStorefront: { type: "boolean" }, hasDraftStorefront: { type: "boolean" },
+                    summary: { type: "object", required: ["totalProducts", "activeCategories", "totalOrders", "totalNetOnlineRevenue", "lowStockVariantCount", "averageNetOnlineRevenuePerPaidOrder"], properties: {
+                        totalCustomers: { type: "integer" }, newCustomers: { type: "integer" }, blockedCustomers: { type: "integer" }, inactiveProducts: { type: "integer" }, outOfStockVariantCount: { type: "integer" }, attentionOrderCount: { type: "integer" }, pendingFulfillmentCount: { type: "integer" }, totalProducts: { type: "integer" }, activeCategories: { type: "integer" }, totalOrders: { type: "integer" }, totalNetOnlineRevenue: { type: "number", description: "INR online captures less provider-observed gateway refunds." }, lowStockVariantCount: { type: "integer" }, averageNetOnlineRevenuePerPaidOrder: { type: "number", description: "Average across orders with positive net online captures after provider-observed gateway refunds." }, activeBanners: { type: "integer" }, publishedBlogs: { type: "integer" }, draftBlogs: { type: "integer" }, pendingReviews: { type: "integer" }, hasPublishedStorefront: { type: "boolean" }, hasDraftStorefront: { type: "boolean" },
                         allTimeTotalOrders: { type: "integer" }, allTimeCompletedOrders: { type: "integer" }, allTimeProcessingOrders: { type: "integer" }, allTimeTotalRevenue: { type: "number", description: "INR net online captures after provider-observed gateway refunds; excludes COD and manual bank-transfer refunds." }
                     } },
                     revenueTrend: { type: "array", minItems: 1, maxItems: 366, items: { type: "object", required: ["date", "amount", "orders"], properties: { date: { type: "string", format: "date" }, amount: { type: "number" }, orders: { type: "integer" } } } },
@@ -776,28 +742,6 @@ const openapi = {
             ProductVariant: { type: "object", required: ["sku", "label", "packSize", "packSizeUnit", "packQuantity", "productWeight", "productWeightUnit", "displayRate", "printedMrp", "stock", "pricePerBaseUnit", "isDefault", "paymentMethod", "isActive"], additionalProperties: false, properties: { _id: { type: "string" }, sku: { type: "string" }, label: { type: "string" }, displayOrder: { type: "integer", minimum: 0 }, isDefault: { type: "boolean" }, packSize: { type: "number", minimum: 0 }, packSizeUnit: { type: "string" }, packQuantity: { type: "integer", minimum: 1 }, productWeight: { type: "number", minimum: 0 }, productWeightUnit: { type: "string", enum: ["kg", "g"] }, dimensions: { anyOf: [{ $ref: "#/components/schemas/ProductDimensions" }, { type: "null" }] }, displayRate: { type: "number", minimum: 0 }, printedMrp: { type: "number", minimum: 0 }, gstPercentage: { type: "number", minimum: 0, maximum: 100 }, discountOnMrpRs: { type: "number", minimum: 0 }, discountPercentage: { type: "number", minimum: 0, maximum: 100 }, stock: { type: "integer", minimum: 0 }, paymentMethod: { type: "string", enum: ["ONLINE", "COD", "BOTH"] }, isPrepaidAllowed: { type: "boolean" }, isPartialPaymentAllowed: { type: "boolean" }, minimumPartialPaymentPercentage: { type: "number", minimum: 10, maximum: 99 }, codCharge: { type: "number", minimum: 0 }, pricePerBaseUnit: { type: "number", minimum: 0 }, isActive: { type: "boolean" } } },
             Product: { type: "object", required: ["title", "slug", "categoryId", "productImages", "variants", "status", "isDeleted"], additionalProperties: false, properties: { _id: { type: "string" }, hsnCode: { type: "string" }, title: { type: "string" }, slug: { type: "string" }, brandName: { type: "string" }, technicalName: { type: "string" }, description: { type: "string" }, productImages: { type: "array", items: { $ref: "#/components/schemas/ProductImage" } }, categoryId: { type: "string" }, assignedCollections: { type: "array", items: { type: "string" } }, isFeatured: { type: "boolean" }, variants: { type: "array", items: { $ref: "#/components/schemas/ProductVariant" } }, averageRating: { type: "number", minimum: 0, maximum: 5 }, totalReviews: { type: "integer", minimum: 0 }, refundPolicy: { type: "object", properties: { isApplicable: { type: "boolean" }, returnWindowDays: { type: "integer", minimum: 0 } } }, status: { type: "string", enum: ["ACTIVE", "INACTIVE", "DRAFT"] }, isDeleted: { type: "boolean" }, deletedAt: { type: ["string", "null"], format: "date-time" }, createdAt: { type: "string", format: "date-time" }, updatedAt: { type: "string", format: "date-time" }, version: { type: "integer", minimum: 0 } } },
             ProductListResponse: { allOf: [{ $ref: "#/components/schemas/ApiSuccess" }], properties: { total: { type: "integer" }, page: { type: "integer" }, pages: { type: "integer" }, products: { type: "array", items: { $ref: "#/components/schemas/Product" } }, data: { type: "array", items: { $ref: "#/components/schemas/Product" } } } },
-            Coupon: { type: "object", required: ["code", "valueType", "value", "minimumPurchase", "status", "startDate", "endDate", "timesUsed", "createdAt", "updatedAt", "version"], properties: { _id: { type: "string" }, code: { type: "string" }, valueType: { type: "string", enum: ["PERCENTAGE", "FIXED_AMOUNT"] }, value: { type: "number", minimum: 0 }, minimumPurchase: { type: "number", minimum: 0 }, status: { type: "string", enum: ["ACTIVE", "INACTIVE", "EXPIRED"] }, startDate: { type: "string", format: "date-time" }, endDate: { type: ["string", "null"], format: "date-time" }, timesUsed: { type: "integer", minimum: 0 }, createdAt: { type: "string", format: "date-time" }, updatedAt: { type: "string", format: "date-time" }, version: { type: "integer", minimum: 0 } } },
-            CouponListResponse: { allOf: [{ $ref: "#/components/schemas/ApiSuccess" }], properties: { total: { type: "integer" }, page: { type: "integer" }, pages: { type: "integer" }, data: { type: "array", items: { $ref: "#/components/schemas/Coupon" } } } },
-            AdminCouponPage: { type: "object", required: ["success", "data", "page", "limit", "pages", "total"], properties: {
-                success: { type: "boolean" }, page: { type: "integer" }, limit: { type: "integer" },
-                pages: { type: "integer" }, total: { type: "integer" }, data: { type: "array", items: {
-                    allOf: [{ $ref: "#/components/schemas/CouponFields" }],
-                    properties: { effectiveStatus: { type: "string", enum: ["ACTIVE", "INACTIVE", "SCHEDULED", "EXPIRED"] },
-                        timesUsed: { type: "integer" }, _id: { type: "string" }, createdAt: { type: "string", format: "date-time" },
-                        updatedAt: { type: "string", format: "date-time" } }
-                } }
-            } },
-            CouponFields: { type: "object", properties: {
-                code: { type: "string", minLength: 1, maxLength: 64 },
-                valueType: { type: "string", enum: ["PERCENTAGE", "FIXED_AMOUNT"] },
-                value: { type: "number", minimum: 0 }, minimumPurchase: { type: "number", minimum: 0 },
-                status: { type: "string", enum: ["ACTIVE", "INACTIVE", "EXPIRED"] },
-                startDate: { type: "string", description: "ISO date or timestamp. Defaults to now on creation." },
-                endDate: { type: ["string", "null"], description: "ISO date or timestamp. Null clears the end date." },
-            } },
-            CouponWriteResponse: { type: "object", properties: { success: { type: "boolean" }, data: { $ref: "#/components/schemas/Coupon" } } },
-            CouponWrite: { type: "object", minProperties: 1, allOf: [{ $ref: "#/components/schemas/CouponFields" }] },
-            CouponCreate: { type: "object", required: ["code", "valueType", "value"], allOf: [{ $ref: "#/components/schemas/CouponFields" }] },
             CustomerResponse: { allOf: [{ $ref: "#/components/schemas/ApiSuccess" }], properties: {
                 customer: { type: "object", additionalProperties: true, properties: { note: { type: "string", description: "Internal note included only in the admin profile read." } } },
                 data: { type: "object", additionalProperties: true, properties: { note: { type: "string", description: "Internal note included only in the admin profile read." } } },
@@ -841,11 +785,10 @@ const openapi = {
                 email: { type: "string" }, phoneNumber: { type: "string" }, accountStatus: { type: "string" },
                 createdAt: { type: "string", format: "date-time" }
             } },
-            CartResponse: { allOf: [{ $ref: "#/components/schemas/ApiSuccess" }], description: "Cart persistence stores customerId, productId, variantId, quantity and couponCode, plus private retry receipts. Prices, availability, totals and payment choices are calculated. Unavailable carts return null totals, checkoutAllowed=false and an availabilityMessage; unavailable lines remain visible for removal.", properties: { data: { type: "object", additionalProperties: true, properties: { subtotal: { type: "number", nullable: true }, discountAmount: { type: "number", nullable: true }, total: { type: "number", nullable: true }, checkoutAllowed: { type: "boolean" }, paymentOptions: { type: "array", items: { type: "string", enum: ["PREPAID", "PARTIAL", "COD"] } }, minimumPartialPaymentPercentage: { type: "number", nullable: true, minimum: 10, maximum: 99 }, availabilityMessage: { type: "string" } } }, operation: { type: "object", properties: { replayed: { type: "boolean" } } }, migration: { type: "object", properties: { replayed: { type: "boolean" } } } } },
+            CartResponse: { allOf: [{ $ref: "#/components/schemas/ApiSuccess" }], description: "Cart persistence stores customerId, productId, variantId, quantity, plus private retry receipts. Prices, availability, totals and payment choices are calculated. Unavailable carts return null totals, checkoutAllowed=false and an availabilityMessage; unavailable lines remain visible for removal.", properties: { data: { type: "object", additionalProperties: true, properties: { subtotal: { type: "number", nullable: true }, discountAmount: { type: "number", nullable: true }, total: { type: "number", nullable: true }, checkoutAllowed: { type: "boolean" }, paymentOptions: { type: "array", items: { type: "string", enum: ["PREPAID", "PARTIAL", "COD"] } }, minimumPartialPaymentPercentage: { type: "number", nullable: true, minimum: 10, maximum: 99 }, availabilityMessage: { type: "string" } } }, operation: { type: "object", properties: { replayed: { type: "boolean" } } }, migration: { type: "object", properties: { replayed: { type: "boolean" } } } } },
             AuthResponse: { allOf: [{ $ref: "#/components/schemas/ApiSuccess" }], properties: { token: { type: "string" }, csrfToken: { type: "string" }, customer: { type: "object", additionalProperties: true } }, description: "Also sets the HttpOnly refresh cookie." },
             RefreshResponse: { allOf: [{ $ref: "#/components/schemas/ApiSuccess" }], properties: { token: { type: "string" }, csrfToken: { type: "string" }, customer: { type: "object", additionalProperties: true } }, description: "Also rotates the HttpOnly refresh cookie." },
             ReviewListResponse: { allOf: [{ $ref: "#/components/schemas/ApiSuccess" }], properties: { total: { type: "integer" }, page: { type: "integer" }, limit: { type: "integer", maximum: 10 }, pages: { type: "integer" }, stats: { type: "object" }, reviews: { type: "array", items: { type: "object", additionalProperties: true } } } },
-            CustomerReviewListResponse: { allOf: [{ $ref: "#/components/schemas/ApiSuccess" }], properties: { total: { type: "integer" }, page: { type: "integer" }, limit: { type: "integer", maximum: 50 }, pages: { type: "integer" }, reviews: { type: "array", items: { type: "object", additionalProperties: true, properties: { id: { type: "string" }, status: { type: "string", enum: ["PENDING", "APPROVED", "REJECTED"] }, productId: { type: "string" }, title: { type: "string" }, comment: { type: "string" } } } } } },
             ReviewEligibilityResponse: { allOf: [{ $ref: "#/components/schemas/ApiSuccess" }], properties: { eligibility: { type: "object", required: ["canSubmit", "isVerifiedBuyer", "reason"], properties: { canSubmit: { type: "boolean" }, isVerifiedBuyer: { type: "boolean" }, reason: { type: "string", enum: ["ELIGIBLE", "REVIEW_ALREADY_EXISTS"] }, existingReview: { type: "object", nullable: true } } } } },
             AdminReviewListResponse: { allOf: [{ $ref: "#/components/schemas/ApiSuccess" }], properties: { total: { type: "integer" }, page: { type: "integer" }, limit: { type: "integer", maximum: 50 }, pages: { type: "integer" }, reviews: { type: "array", items: { type: "object", additionalProperties: true, properties: { id: { type: "string" }, status: { type: "string", enum: ["PENDING", "APPROVED", "REJECTED"] }, customerId: { type: "string" }, product: { type: "object", nullable: true } } } } } },
             ReviewResponse: { allOf: [{ $ref: "#/components/schemas/ApiSuccess" }], properties: { review: { type: "object", additionalProperties: true } } },
@@ -876,7 +819,6 @@ const openapi = {
             GuestCartMigrationRequest: { type: "object", required: ["items"], additionalProperties: false, properties: { items: { type: "array", minItems: 1, maxItems: 100, items: { type: "object", required: ["productId", "quantity"], anyOf: [{ required: ["variantId"] }, { required: ["variantSku"] }], additionalProperties: false, properties: { productId: { type: "string", pattern: "^[a-fA-F0-9]{24}$" }, variantId: { type: "string", pattern: "^[a-fA-F0-9]{24}$" }, variantSku: { type: "string", maxLength: 128 }, quantity: { type: "integer", minimum: 1, maximum: 1000 } } } } } },
             BulkCartItemsRequest: { type: "object", required: ["items"], additionalProperties: false, properties: { items: { type: "array", minItems: 1, maxItems: 100, items: { type: "object", required: ["productId", "quantity"], anyOf: [{ required: ["variantId"] }, { required: ["variantSku"] }], additionalProperties: false, properties: { productId: { type: "string", pattern: "^[a-fA-F0-9]{24}$" }, variantId: { type: "string", pattern: "^[a-fA-F0-9]{24}$" }, variantSku: { type: "string", maxLength: 128 }, quantity: { type: "integer", minimum: 1, maximum: 1000 } } } } } },
             CartQuantityRequest: { type: "object", required: ["quantity"], properties: { quantity: { type: "integer", minimum: 0, maximum: 1000 } } },
-            ApplyCouponRequest: { type: "object", required: ["couponCode"], properties: { couponCode: { type: "string", maxLength: 64 } }, description: "Implementation uses couponCode; Postman example currently says code." },
             ReviewRequest: { type: "object", required: ["productId", "title", "comment"], properties: { productId: { type: "string", pattern: "^[a-fA-F0-9]{24}$" }, isAnonymous: { type: "boolean", default: false }, rating: { type: "integer", minimum: 1, maximum: 5, default: 5 }, title: { type: "string", minLength: 1, maxLength: 120 }, comment: { type: "string", minLength: 10, maxLength: 2000 }, images: { type: "array", maxItems: 5, items: { type: "string", format: "uri" } }, video: { type: "string", format: "uri" } }, additionalProperties: false },
             ProductImageUrls: { type: "object", required: ["originalObjectName", "midObjectName", "lowObjectName"], properties: {
                 originalObjectName: { type: "string", format: "uri" }, midObjectName: { type: "string", format: "uri" }, lowObjectName: { type: "string", format: "uri" },
@@ -893,6 +835,7 @@ const openapi = {
             DeleteReviewMediaRequest: { type: "object", required: ["images"], additionalProperties: false, properties: { images: { type: "array", maxItems: 5, items: { type: "string", format: "uri" } }, video: { type: "string", format: "uri" } } },
             CheckoutItem: { type: "object", required: ["productId", "variantId", "quantity"], additionalProperties: false, properties: { productId: { type: "string" }, variantId: { type: "string" }, quantity: { type: "integer", minimum: 1, maximum: 1000 } } },
             CheckoutAddress: { type: "object", required: ["addressLine1", "city", "state", "pincode"], description: "Names and phone default to the authenticated customer. Country defaults to IN.", additionalProperties: false, properties: { firstName: { type: "string", maxLength: 80 }, lastName: { type: "string", maxLength: 80 }, phoneNumber: { type: "string", maxLength: 32 }, addressLine1: { type: "string", maxLength: 255 }, addressLine2: { type: "string", maxLength: 255 }, villageArea: { type: "string", maxLength: 120 }, city: { type: "string", maxLength: 120 }, state: { type: "string", maxLength: 120 }, country: { type: "string", description: "Two-letter country code. India is accepted as an alias for IN." }, pincode: { type: "string", pattern: "^[0-9]{6}$" }, isDefault: { type: "boolean", description: "Accepted from a saved address and omitted from the order snapshot." } } },
+            CodOrderRequest: { type: "object", required: ["shippingAddress", "paymentType"], additionalProperties: false, description: "Omit items to check out the current cart. BUY_NOW must include exactly one explicit item and a valid quoteId; it leaves the cart unchanged. Include a UUID Idempotency-Key header (preferred) or idempotencyKey body field.", properties: { idempotencyKey: { type: "string", format: "uuid" }, checkoutMode: { type: "string", enum: ["CART", "BUY_NOW"], default: "CART" }, quoteId: { type: "string", maxLength: 64 }, items: { type: "array", minItems: 1, maxItems: 100, items: { $ref: "#/components/schemas/CheckoutItem" } }, shippingAddress: { $ref: "#/components/schemas/CheckoutAddress" }, billingAddress: { $ref: "#/components/schemas/CheckoutAddress" }, paymentType: { type: "string", enum: ["COD"] }, note: { type: "string", maxLength: 500 } } },
             OnlineOrderRequest: { type: "object", required: ["shippingAddress"], additionalProperties: false, properties: {
                 idempotencyKey: { type: "string", format: "uuid" },
                 checkoutMode: { type: "string", enum: ["CART", "BUY_NOW"], default: "CART", description: "BUY_NOW requires exactly one explicit item and a quoteId; it does not read or mutate the cart." },
@@ -900,7 +843,7 @@ const openapi = {
                 paymentType: { type: "string", enum: ["PREPAID", "PARTIAL"], default: "PREPAID" },
                 advancePercentage: { type: "number", minimum: 10, maximum: 100, description: "PARTIAL accepts the highest cart minimum through 99. PREPAID accepts only 100 or omission." },
                 items: { type: "array", minItems: 1, maxItems: 100, description: "Omit to reserve the current cart. Product prices and totals are always read from the current catalog.", items: { $ref: "#/components/schemas/CheckoutItem" } },
-                shippingAddress: { $ref: "#/components/schemas/CheckoutAddress" }, billingAddress: { $ref: "#/components/schemas/CheckoutAddress" }, couponCode: { type: "string", maxLength: 64 }, note: { type: "string", maxLength: 500 }
+                shippingAddress: { $ref: "#/components/schemas/CheckoutAddress" }, billingAddress: { $ref: "#/components/schemas/CheckoutAddress" }, note: { type: "string", maxLength: 500 },
             } },
             OnlineOrderResponse: { type: "object", required: ["success", "orderNumber", "razorpayOrderId", "amount", "currency"], properties: {
                 success: { type: "boolean" }, keyId: { type: "string", description: "Public Razorpay key; never the key secret." },
@@ -916,7 +859,6 @@ const openapi = {
                 advancePercentage: { type: "number", minimum: 10, maximum: 100 },
                 items: { type: "array", minItems: 1, maxItems: 100, items: { $ref: "#/components/schemas/CheckoutItem" } },
                 shippingAddress: { $ref: "#/components/schemas/CheckoutAddress" },
-                couponCode: { type: "string", maxLength: 64 },
             } },
             CheckoutQuoteResponse: { type: "object", required: ["success", "data"], properties: {
                 success: { type: "boolean" },
@@ -930,7 +872,6 @@ const openapi = {
                         advancePercentage: { type: "number" },
                         minimumPartialPaymentPercentage: { type: "number", minimum: 10, maximum: 99 },
                         allowedPaymentTypes: { type: "array", items: { type: "string", enum: ["COD", "PREPAID", "PARTIAL"] } },
-                        couponCode: { type: "string" },
                         pricing: {
                             type: "object",
                             properties: {
@@ -965,7 +906,6 @@ const openapi = {
                     additionalProperties: true,
                 },
             } },
-            CodOrderRequest: { type: "object", required: ["shippingAddress", "paymentType"], additionalProperties: false, description: "Omit items to check out the current cart. BUY_NOW must include exactly one explicit item and a valid quoteId; it leaves the cart unchanged. Include a UUID Idempotency-Key header (preferred) or idempotencyKey body field.", properties: { idempotencyKey: { type: "string", format: "uuid" }, checkoutMode: { type: "string", enum: ["CART", "BUY_NOW"], default: "CART" }, quoteId: { type: "string", maxLength: 64 }, items: { type: "array", minItems: 1, maxItems: 100, items: { $ref: "#/components/schemas/CheckoutItem" } }, shippingAddress: { $ref: "#/components/schemas/CheckoutAddress" }, billingAddress: { $ref: "#/components/schemas/CheckoutAddress" }, couponCode: { type: "string", maxLength: 64 }, paymentType: { type: "string", enum: ["COD"] }, note: { type: "string", maxLength: 500 } } },
             OrderItemActionRequest: { type: "object", required: ["itemOrderIds"], additionalProperties: false, properties: { itemOrderIds: { type: "array", minItems: 1, maxItems: 100, uniqueItems: true, items: { type: "string" } }, reason: { type: "string", maxLength: 1000 } } },
             OrderReturnRequest: { type: "object", required: ["action", "itemOrderIds"], additionalProperties: false, properties: { action: { type: "string", enum: ["REQUEST", "RECEIVE", "REJECT"] }, itemOrderIds: { type: "array", minItems: 1, maxItems: 100, uniqueItems: true, items: { type: "string" } }, reason: { type: "string", maxLength: 1000 } } },
             OrderFulfillmentRequest: { type: "object", required: ["action", "itemOrderIds"], additionalProperties: false, properties: { action: { type: "string", enum: ["CONFIRM", "DISPATCH", "DELIVER"] }, itemOrderIds: { type: "array", minItems: 1, maxItems: 100, uniqueItems: true, items: { type: "string" } }, shipment: { type: "object", additionalProperties: false, properties: { bookingReference: { type: "string" }, packageWeightKg: { type: "number", minimum: 0 }, lengthCm: { type: "number", minimum: 0 }, breadthCm: { type: "number", minimum: 0 }, heightCm: { type: "number", minimum: 0 }, carrier: { type: "string" }, trackingNumber: { type: "string" }, labelReference: { type: "string" }, lastTrackingDescription: { type: "string" } } } } },
