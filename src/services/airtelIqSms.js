@@ -28,12 +28,7 @@ function getAirtelConfig(env = process.env) {
     if (url.origin !== "https://iqsms.airtel.in" || url.username || url.password || url.search || url.hash) {
         throw new Error("AIRTEL_IQ_URL must use the Airtel IQ HTTPS origin");
     }
-    const rawDomain = typeof env.AIRTEL_IQ_WEBOTP_DOMAIN === "string" ? env.AIRTEL_IQ_WEBOTP_DOMAIN.trim() : "";
-    const webOtpDomain = rawDomain.replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
-    if (rawDomain && (!webOtpDomain || /[\s\r\n@#]/.test(webOtpDomain))) {
-        throw new Error("Invalid AIRTEL_IQ_WEBOTP_DOMAIN");
-    }
-    return { ...config, url: url.href, ...(webOtpDomain ? { webOtpDomain } : {}) };
+    return { ...config, url: url.href };
 }
 
 async function sendAirtelOtp(config, phone, otp, fetchSms = fetch) {
@@ -57,9 +52,7 @@ async function sendAirtelOtp(config, phone, otp, fetchSms = fetch) {
                 sourceAddress: config.sourceAddress,
                 entityId: config.entityId,
                 dltTemplateId: config.dltTemplateId,
-                message: config.webOtpDomain
-                    ? `${config.template.replace("{otp}", otp)}\n\n@${config.webOtpDomain} #${otp}`
-                    : config.template.replace("{otp}", otp),
+                message: config.template.replace("{otp}", otp),
                 messageType: "SERVICE_IMPLICIT",
                 otp: true,
             }),
